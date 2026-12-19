@@ -1,0 +1,22 @@
+{
+  "glasses-1": {
+    "title": "Оправа №1",
+    "subtitle": "Лёгкий металл · UV400",
+    "glb": "./assets/glasses-1.glb",
+    "tune": { "scale": 1, "y": 0, "z": 0 },
+    "stores": [
+      { "name": "Оптика Центр", "address": "пр. Чуй, 120", "price": 3200, "lat": 42.8759, "lng": 74.6036 },
+      { "name": "Vistavka Eyewear", "address": "ул. Киевская, 95", "price": 2750, "lat": 42.8732, "lng": 74.5941 }
+    ]
+  },
+  "glasses-2": {
+    "title": "Оправа №2",
+    "subtitle": "Ацетат · поляризация",
+    "glb": "./assets/glasses-2.glb",
+    "tune": { "scale": 1, "y": 0, "z": 0 },
+    "stores": [
+      { "name": "Оптика Центр", "address": "пр. Чуй, 120", "price": 4100, "lat": 42.8759, "lng": 74.6036 },
+      { "name": "Sun & Frame", "address": "ул. Токтогула, 140", "price": 3500, "lat": 42.8708, "lng": 74.5912 }
+    ]
+  }
+}
