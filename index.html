@@ -5,117 +5,200 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#ffffff">
   <meta name="color-scheme" content="light">
-  <meta name="description" content="OCHI — виртуальная примерка очков в реальном времени. Примеряйте 3D-оправы в браузере и находите магазины рядом.">
-  <title>OCHI — Виртуальная примерка очков</title>
+  <meta name="description" content="OCHI — AI-примерка очков по фото. Загрузите портрет или сделайте селфи и посмотрите, как сидит выбранная оправа.">
+  <title>OCHI — AI-примерка очков по фото</title>
 
-  <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230071e3'/%3E%3Cg fill='none' stroke='white' stroke-width='5' stroke-linecap='round'%3E%3Ccircle cx='21' cy='34' r='11'/%3E%3Ccircle cx='43' cy='34' r='11'/%3E%3Cpath d='M32 32c-1-3-2-4-3-5M10 29l-5-5M54 29l5-5'/%3E%3C/g%3E%3C/svg%3E">
-
-  <script type="importmap">
-    {
-      "imports": {
-        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.min.js",
-        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
-      }
-    }
-  </script>
-
   <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
   <noscript>
-    <div class="noscript">Для виртуальной примерки включите JavaScript в браузере.</div>
+    <div class="noscript">Для работы AI-примерки включите JavaScript в браузере.</div>
   </noscript>
 
   <header class="nav">
     <div class="nav-inner">
-      <a class="logo" href="#top">OCHI</a>
+      <a class="logo" href="#top">OCHI<span class="logo-ai" aria-hidden="true">AI</span></a>
       <nav class="nav-links" aria-label="Основная навигация">
         <a href="#tryon">Примерка</a>
-        <a href="#catalog">Модели</a>
+        <a href="#catalog">Оправы</a>
         <button class="nav-link-btn" id="shopsNavBtn" type="button" aria-controls="drawer" aria-expanded="false">Где купить</button>
       </nav>
-      <span class="status-badge" id="status" role="status" aria-live="polite" data-state="loading" title="Загрузка…">
-        <span class="status-dot" aria-hidden="true"></span>
-        <span id="statusText">Загрузка…</span>
-      </span>
     </div>
   </header>
 
   <main id="top">
     <section class="hero">
-      <p class="hero-kicker">AR-примерочная</p>
-      <h1>Очки</h1>
-      <p class="hero-sub">Примеряйте 3D-оправы в реальном времени прямо в браузере и находите лучшие цены рядом с вами.</p>
+      <p class="hero-kicker">AI-примерка очков</p>
+      <h1>Очки на вашем фото</h1>
+      <p class="hero-sub">Загрузите портрет или сделайте селфи — AI аккуратно посадит выбранную оправу, сохранив ваше лицо, свет и фон.</p>
       <div class="hero-actions">
-        <button class="btn btn-primary" id="heroStartBtn" type="button">Включить камеру</button>
-        <button class="btn btn-outline" id="heroShopsBtn" type="button" aria-controls="drawer" aria-expanded="false">Где купить</button>
+        <button class="btn btn-primary" type="button" data-action="upload">Загрузить фото</button>
+        <button class="btn btn-outline" type="button" data-action="selfie" aria-haspopup="dialog">Сделать селфи</button>
       </div>
-      <p class="hero-note">Камера работает прямо в браузере — видео не покидает ваше устройство.</p>
+      <p class="hero-note">Анфас, 3/4 и профиль · Без установки · Фото уходит на сервис только после нажатия «Примерить»</p>
     </section>
 
     <section class="tryon-section" id="tryon" aria-labelledby="tryonTitle">
-      <h2 class="sr-only" id="tryonTitle">Виртуальная примерка</h2>
-      <div class="viewport-card">
-        <div class="stage" id="stage">
-          <video id="camera" playsinline muted autoplay aria-label="Изображение с камеры"></video>
-          <canvas id="gl" aria-hidden="true"></canvas>
+      <div class="section-heading section-heading--left">
+        <p class="section-kicker">Фото-примерка</p>
+        <h2 id="tryonTitle">Соберите образ</h2>
+      </div>
 
-          <div class="stage-placeholder" id="hint" role="status" aria-live="polite">
-            <span class="spinner" id="hintSpinner" hidden aria-hidden="true"></span>
-            <p class="placeholder-title" id="hintTitle">Камера выключена</p>
-            <p class="placeholder-text" id="hintText">Нажмите «Включить камеру» и наведите её на лицо</p>
+      <div class="workspace">
+        <div class="stage-panel" id="stagePanel">
+          <div class="photo-stage">
+            <div class="stage-empty" id="stageEmpty">
+              <span class="empty-icon" aria-hidden="true">
+                <svg viewBox="0 0 96 64" width="96" height="64">
+                  <g fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round">
+                    <circle cx="29" cy="38" r="17"/>
+                    <circle cx="67" cy="38" r="17"/>
+                    <path d="M46 35c1-4 3-7 6-9M12 27L5 20M84 27l7-7M40 35c3-2 11-2 16 0"/>
+                  </g>
+                </svg>
+              </span>
+              <h3>Здесь появится ваша примерка</h3>
+              <p>Загрузите фото или сделайте селфи, выберите оправу и нажмите «Примерить».</p>
+            </div>
+
+            <div class="media-frame" id="mediaFrame" hidden>
+              <img class="source-image" id="sourceImage" alt="Ваше фото">
+              <span class="source-badge" id="sourceBadge">Исходное фото</span>
+
+              <div class="compare" id="compare" data-view="slider" hidden>
+                <div class="compare-pane compare-pane-before">
+                  <img id="beforeImage" alt="Фото до примерки" draggable="false">
+                </div>
+                <div class="compare-pane compare-pane-after">
+                  <img id="afterImage" alt="Фото после примерки" draggable="false">
+                </div>
+                <span class="compare-label compare-label-before" aria-hidden="true">До</span>
+                <span class="compare-label compare-label-after" aria-hidden="true">После</span>
+                <div class="compare-handle" id="compareHandle" role="slider" tabindex="0" aria-label="Положение разделителя «До / После»" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50" aria-orientation="horizontal">
+                  <span class="compare-grip" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="18" height="18">
+                      <path d="M9 7l-4 5 4 5M15 7l4 5-4 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                  </span>
+                </div>
+              </div>
+
+              <div class="stage-overlay stage-loading" id="stageLoading" role="status" aria-live="polite" hidden>
+                <span class="spinner spinner-lg" aria-hidden="true"></span>
+                <p class="loading-title">Подбираем посадку…</p>
+                <p class="loading-text">AI сохраняет лицо, фон и одежду</p>
+                <button class="btn btn-outline btn-sm stage-cancel" id="cancelBtn" type="button">Отменить</button>
+              </div>
+
+              <div class="stage-overlay stage-error" id="stageError" role="alert" hidden>
+                <div class="error-card">
+                  <span class="error-icon" aria-hidden="true">!</span>
+                  <h3 class="error-title">Не получилось</h3>
+                  <p class="error-text" id="errorText"></p>
+                  <div class="error-actions">
+                    <button class="btn btn-primary btn-sm" id="retryBtn" type="button">Повторить</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="compare-toolbar" id="compareToolbar" hidden>
+              <div class="segmented" role="group" aria-label="Вид сравнения">
+                <button class="seg-btn" type="button" data-compare-view="before" aria-pressed="false">До</button>
+                <button class="seg-btn" type="button" data-compare-view="after" aria-pressed="false">После</button>
+                <button class="seg-btn is-active" type="button" data-compare-view="slider" aria-pressed="true">Сравнить</button>
+                <button class="seg-btn" type="button" data-compare-view="side" aria-pressed="false">Рядом</button>
+              </div>
+              <button class="btn btn-outline btn-sm download-btn" id="downloadBtn" type="button">
+                <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+                  <path d="M12 4v11m0 0l-4-4m4 4l4-4M5 19h14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+                Скачать
+              </button>
+            </div>
+            <p class="result-stale" id="resultStale" hidden>Параметры изменились — нажмите «Примерить», чтобы обновить результат.</p>
           </div>
         </div>
 
-        <div class="viewport-bar">
-          <div class="bar-main">
-            <button class="btn btn-primary btn-sm" id="camBtn" type="button">Включить камеру</button>
-            <button class="btn btn-outline btn-sm" id="stopBtn" type="button" hidden>Остановить</button>
+        <aside class="control-panel" aria-label="Параметры примерки">
+          <div class="control-step">
+            <div class="step-head">
+              <span class="step-index" aria-hidden="true">1</span>
+              <h3>Фото</h3>
+            </div>
+            <div class="photo-actions">
+              <button class="btn btn-primary btn-sm" type="button" data-action="upload">Загрузить фото</button>
+              <button class="btn btn-outline btn-sm" type="button" data-action="selfie" aria-haspopup="dialog">Сделать селфи</button>
+            </div>
+            <p class="control-hint" id="photoHint">JPG, PNG или WebP · до 25 МБ. Подойдёт анфас, 3/4 и профиль.</p>
+            <p class="control-alert" id="photoNotice" role="alert" hidden></p>
           </div>
 
-          <div class="tune" role="group" aria-label="Точная подгонка оправы">
-            <label class="tune-control">
-              <span class="tune-head">
-                <span class="tune-name">Размер</span>
-                <output class="tune-value" id="scaleOut" for="scaleRange">1.00×</output>
-              </span>
-              <input id="scaleRange" type="range" min="0.6" max="1.6" step="0.01" value="1" autocomplete="off">
-            </label>
-
-            <label class="tune-control">
-              <span class="tune-head">
-                <span class="tune-name">Высота</span>
-                <output class="tune-value" id="heightOut" for="heightRange">+0.00 см</output>
-              </span>
-              <input id="heightRange" type="range" min="-3" max="3" step="0.05" value="0" autocomplete="off">
-            </label>
-
-            <button class="tune-reset" id="resetTune" type="button" title="Вернуть значения из каталога">Сброс</button>
+          <div class="control-step">
+            <div class="step-head">
+              <span class="step-index" aria-hidden="true">2</span>
+              <h3>Оправка</h3>
+            </div>
+            <div class="frame-quick" id="frameQuick" aria-label="Выбор оправы">
+              <span class="frame-quick-loading">Загружаем каталог…</span>
+            </div>
+            <div class="frame-selected">
+              <span class="frame-selected-name" id="selectedFrameName">—</span>
+              <button class="link-btn" id="selectedShopsBtn" type="button" aria-controls="drawer" aria-expanded="false">Где купить</button>
+            </div>
           </div>
-        </div>
+
+          <div class="control-step">
+            <div class="step-head">
+              <span class="step-index" aria-hidden="true">3</span>
+              <h3>Ракурс и пожелания</h3>
+            </div>
+            <label class="field-label" for="angleSelect">Ракурс на фото</label>
+            <select class="field-select" id="angleSelect">
+              <option value="auto">Определить автоматически</option>
+              <option value="front">Анфас</option>
+              <option value="three_quarter">3/4</option>
+              <option value="profile">Профиль</option>
+            </select>
+            <label class="field-label" for="styleNote">Пожелания к посадке <span class="optional">необязательно</span></label>
+            <textarea class="field-textarea" id="styleNote" rows="3" maxlength="300" placeholder="Например: посадить чуть ниже, сохранить блики на линзах"></textarea>
+          </div>
+
+          <button class="btn btn-primary btn-wide" id="generateBtn" type="button" disabled>Примерить</button>
+          <p class="generate-note" id="generateNote">Сначала добавьте фото.</p>
+          <p class="privacy-note">
+            <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
+              <rect x="5" y="11" width="14" height="9" rx="2" fill="none" stroke="currentColor" stroke-width="1.6"/>
+              <path d="M8 11V8a4 4 0 018 0v3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+            </svg>
+            Фото уйдёт на сервис примерки только после нажатия «Примерить». API-ключи остаются на сервере.
+          </p>
+        </aside>
       </div>
     </section>
 
     <section class="catalog-section" id="catalog" aria-labelledby="catalogTitle">
-      <h2 id="catalogTitle">Выберите оправу</h2>
-      <div class="models-grid" id="models" aria-label="Модели очков"></div>
+      <div class="section-heading">
+        <p class="section-kicker">Коллекция</p>
+        <h2 id="catalogTitle">Каталог оправ</h2>
+        <p class="section-sub">Выберите оправу — она сразу появится в параметрах примерки.</p>
+      </div>
+      <div class="models-grid" id="models">
+        <div class="catalog-loading">Загружаем каталог…</div>
+      </div>
     </section>
   </main>
 
   <footer class="site-footer">
     <div class="footer-inner">
-      <p>OCHI · Виртуальная примерка очков</p>
+      <p>OCHI · AI-примерка очков. Результат носит ознакомительный характер: реальная посадка может отличаться.</p>
       <p class="credits">
         3D-модели:
         <a href="https://sketchfab.com/3d-models/black-glasses-11940b52003d453b8bd43bf868f1002f" target="_blank" rel="noopener noreferrer">«Black glasses»</a> — Nofil.Khan,
         <a href="https://creativecommons.org/licenses/by-nd/4.0/" target="_blank" rel="noopener noreferrer">CC BY-ND 4.0</a>;
         <a href="https://sketchfab.com/3d-models/glasses-092d998579834a32acc69cfe59cb4139" target="_blank" rel="noopener noreferrer">«Glasses»</a> — ValentynPetrov,
         <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer">CC BY 4.0</a>.
-      </p>
-      <p class="credits">
-        Трекинг лица и occluder: <a href="https://github.com/google-ai-edge/mediapipe" target="_blank" rel="noopener noreferrer">MediaPipe</a> (Apache 2.0).
-        Рендер: <a href="https://threejs.org/" target="_blank" rel="noopener noreferrer">three.js</a> (MIT).
       </p>
     </div>
   </footer>
@@ -152,6 +235,43 @@
     <ul class="store-list" id="storeList"></ul>
   </aside>
 
+  <div class="modal-backdrop modal-backdrop--selfie" id="selfieBackdrop" hidden></div>
+  <section class="selfie-modal" id="selfieModal" role="dialog" aria-modal="true" aria-labelledby="selfieTitle" hidden>
+    <div class="selfie-head">
+      <div>
+        <h2 id="selfieTitle">Сделать селфи</h2>
+        <p>Смотрите в камеру — кадр попадёт в примерку</p>
+      </div>
+      <button class="icon-btn" id="closeSelfie" type="button" aria-label="Закрыть">
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+          <path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+        </svg>
+      </button>
+    </div>
+
+    <div class="selfie-view" id="selfieView">
+      <video id="selfieVideo" playsinline muted autoplay aria-label="Предпросмотр камеры"></video>
+      <span class="selfie-guide" aria-hidden="true"></span>
+      <div class="selfie-status" id="selfieStatus" role="status" aria-live="polite">
+        <span class="spinner" id="selfieSpinner" aria-hidden="true"></span>
+        <p id="selfieStatusText">Запускаем камеру…</p>
+      </div>
+    </div>
+
+    <div class="selfie-actions">
+      <button class="btn btn-primary" id="selfieShot" type="button" disabled>Снять</button>
+      <button class="btn btn-outline" id="selfieCancel" type="button">Отмена</button>
+      <button class="btn btn-outline" id="selfieUploadFallback" type="button" hidden>Загрузить фото</button>
+    </div>
+    <p class="selfie-note">Камера используется только для этого кадра и освобождается сразу после съёмки.</p>
+  </section>
+
+  <input type="file" id="photoInput" class="file-input-hidden" accept="image/*" capture="user" tabindex="-1" aria-hidden="true">
+
+  <script>
+    // Для GitHub Pages укажите здесь URL вашего backend-прокси:
+    // window.OCHI_CONFIG = { tryOnEndpoint: 'https://your-proxy.example.com/api/try-on' };
+  </script>
   <script type="module" src="./app.js"></script>
 </body>
 </html>

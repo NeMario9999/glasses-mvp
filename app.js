@@ -1,68 +1,42 @@
-import * as THREE from 'three';
-import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-import { OBJLoader } from 'three/addons/loaders/OBJLoader.js';
-import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-
 /* ======================================================================
-   OCHI — виртуальная примерка очков.
+   OCHI — AI-примерка очков по фото.
 
-   Важно про координаты MediaPipe:
-   - facialTransformationMatrixes[0].data — column-major 4×4, ровно в том
-     порядке, который ждёт THREE.Matrix4.fromArray();
-   - матрица переводит canonical face (сантиметры) в metric space, где
-     виртуальная камера MediaPipe стоит в (0, 0, 0) и смотрит в -Z,
-     вертикальный FOV = 63°;
-   - матрица посчитана для НЕзеркального кадра. Поэтому мы не зеркалим её
-     вручную, а отражаем CSS-ом и <video>, и <canvas>: очки и лицо
-     отражаются вместе, и поворот головы больше не «переворачивается».
+   Фронтенд полностью статический: никаких API-ключей и сборщика.
+   Фото уходит только по нажатию «Примерить» на ENDPOINT, который можно
+   задать через window.OCHI_CONFIG.tryOnEndpoint (по умолчанию /api/try-on).
    ====================================================================== */
 
-const MEDIAPIPE_VERSION = '0.10.35';
-const MEDIAPIPE_MODULE_URL = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MEDIAPIPE_VERSION}/vision_bundle.mjs`;
-const MEDIAPIPE_WASM_URL = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MEDIAPIPE_VERSION}/wasm`;
+const TRYON_SYSTEM_PROMPT = `Edit the user's portrait photo to realistically place the eyeglasses from the reference eyewear image onto the person's face.
 
-const CATALOG_URL = new URL('./data/stores.json', document.baseURI).href;
-const ASSET_BASE = new URL('./assets/', document.baseURI).href;
-const FACE_MODEL_URL = new URL('./assets/face_landmarker.task', document.baseURI).href;
-const FACE_OCCLUDER_URL = new URL('./assets/canonical_face_model.obj', document.baseURI).href;
+Strict identity preservation:
+- Keep the person's face, eyes, eyebrows, nose shape, skin texture, hair, expression, head pose, and camera angle completely unchanged.
+- Do not beautify, retouch, age, or alter facial proportions.
 
-/* Канонические ориентиры лица MediaPipe, см (+Y вверх, +Z к зрителю). */
-const FACE = Object.freeze({
-  width: 15.48619, // |x[356] - x[127]|
-  eyeY: 2.624618, // (y[33] + y[133]) / 2
-  eyeZ: 3.465663, // среднее z уголков глаз [33, 133, 263, 362]
-  bridgeY: 3.271027, // y[168] — переносица
-  bridgeZ: 5.236015 // z[168] — переносица
+Eyewear fit & perspective:
+- Match the exact frame silhouette, bridge, rim thickness, color, and lens tint from the reference eyewear image.
+- Align the glasses accurately to the bridge of the nose, temples, and eye line for the current head angle (front, 3/4, or profile).
+- If the head is turned, apply natural perspective foreshortening and hide/occlude the far temple naturally behind hair or cheek.
+
+Lighting & lenses:
+- Keep lenses semi-transparent so the eyes and irises remain clearly visible through the glass.
+- Add subtle realistic reflections on the lenses matching the room/outdoor light source.
+- Cast soft, physically plausible contact shadows from the nose pads, frame, and temples onto the bridge of the nose and cheeks.
+- Keep the original background and clothing untouched.`;
+
+const ANGLE_INSTRUCTIONS = Object.freeze({
+  auto: 'determine the head angle automatically (front, 3/4, or profile)',
+  front: 'front view',
+  three_quarter: 'three-quarter view',
+  profile: 'profile view'
 });
-
-const FIT_WIDTH = 0.9; // ширина оправы = 90% ширины лица
-const EYE_DROP = 0.6; // см: линзы чуть ниже линии глаз
-const LENS_GAP = 0.5; // см: передняя плоскость оправы впереди переносицы
-const MEDIAPIPE_VFOV = 63; // вертикальный FOV виртуальной камеры MediaPipe
-const EYE_LANDMARK_IDS = [33, 133, 263, 362];
-const EYE_CORRECTION_LIMIT = 6; // см — предохранитель от выбросов
-const SMOOTH_POS = 0.065;
-const SMOOTH_ROT = 0.06;
-const SMOOTH_SCALE = 0.14;
-const FACE_LOST_GRACE_MS = 250;
-const FACE_MISSES_TO_LOSE = 3;
-const POSE_RESET_GAP_MS = 300;
-
-const TUNE_LIMITS = Object.freeze({
-  scale: [0.6, 1.6],
-  y: [-3, 3],
-  z: [-2, 3]
-});
-
-const SMART_KM_COST = 250; // сом за километр в режиме «Выгодно + рядом»
-const LENS_NAME_RE = /(glass|lens|mirror|линз|стекл)/i;
 
 const FALLBACK_CATALOG = {
   'glasses-1': {
     title: 'Оправа №1',
+    material: 'Металл',
     subtitle: 'Лёгкий металл · UV400',
     glb: 'glasses-1.glb',
-    tune: { scale: 1, y: 0, z: 0 },
+    preview: 'previews/glasses-1.webp',
     stores: [
       { name: 'Оптика Центр', address: 'пр. Чуй, 120', price: 3200, lat: 42.8759, lng: 74.6036 },
       { name: 'Vistavka Eyewear', address: 'ул. Киевская, 95', price: 2750, lat: 42.8732, lng: 74.5941 }
@@ -70,9 +44,10 @@ const FALLBACK_CATALOG = {
   },
   'glasses-2': {
     title: 'Оправа №2',
+    material: 'Ацетат',
     subtitle: 'Ацетат · поляризация',
     glb: 'glasses-2.glb',
-    tune: { scale: 1, y: 0, z: 0 },
+    preview: 'previews/glasses-2.webp',
     stores: [
       { name: 'Оптика Центр', address: 'пр. Чуй, 120', price: 4100, lat: 42.8759, lng: 74.6036 },
       { name: 'Sun & Frame', address: 'ул. Токтогула, 140', price: 3500, lat: 42.8708, lng: 74.5912 }
@@ -80,40 +55,71 @@ const FALLBACK_CATALOG = {
   }
 };
 
+const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+const SMART_KM_COST = 250;
+const DEFAULT_MAX_SIDE = 2048;
+const DEFAULT_JPEG_QUALITY = 0.9;
+const DEFAULT_TIMEOUT_MS = 120000;
+
+const ASSET_BASE = new URL('./assets/', document.baseURI).href;
+const CATALOG_URL = new URL('./data/stores.json', document.baseURI).href;
+
 /* ---------- DOM ---------- */
 
 const $ = (id) => document.getElementById(id);
 
 const els = {
-  video: $('camera'),
-  canvas: $('gl'),
-  stage: $('stage'),
-  status: $('status'),
-  statusText: $('statusText'),
-  hint: $('hint'),
-  hintTitle: $('hintTitle'),
-  hintText: $('hintText'),
-  hintSpinner: $('hintSpinner'),
+  photoInput: $('photoInput'),
+  stagePanel: $('stagePanel'),
+  stageEmpty: $('stageEmpty'),
+  mediaFrame: $('mediaFrame'),
+  sourceImage: $('sourceImage'),
+  sourceBadge: $('sourceBadge'),
+  compare: $('compare'),
+  beforeImage: $('beforeImage'),
+  afterImage: $('afterImage'),
+  compareHandle: $('compareHandle'),
+  stageLoading: $('stageLoading'),
+  cancelBtn: $('cancelBtn'),
+  stageError: $('stageError'),
+  errorText: $('errorText'),
+  retryBtn: $('retryBtn'),
+  compareToolbar: $('compareToolbar'),
+  downloadBtn: $('downloadBtn'),
+  resultStale: $('resultStale'),
+  compareViewButtons: Array.from(document.querySelectorAll('[data-compare-view]')),
+  photoActions: Array.from(document.querySelectorAll('[data-action]')),
+  photoHint: $('photoHint'),
+  photoNotice: $('photoNotice'),
+  frameQuick: $('frameQuick'),
+  selectedFrameName: $('selectedFrameName'),
+  selectedShopsBtn: $('selectedShopsBtn'),
+  angleSelect: $('angleSelect'),
+  styleNote: $('styleNote'),
+  generateBtn: $('generateBtn'),
+  generateNote: $('generateNote'),
   models: $('models'),
-  camBtn: $('camBtn'),
-  heroStartBtn: $('heroStartBtn'),
-  stopBtn: $('stopBtn'),
   shopsNavBtn: $('shopsNavBtn'),
-  heroShopsBtn: $('heroShopsBtn'),
-  scaleRange: $('scaleRange'),
-  heightRange: $('heightRange'),
-  scaleOut: $('scaleOut'),
-  heightOut: $('heightOut'),
-  resetTune: $('resetTune'),
-  drawer: $('drawer'),
   drawerBackdrop: $('drawerBackdrop'),
+  drawer: $('drawer'),
   drawerTitle: $('drawerTitle'),
   drawerMeta: $('drawerMeta'),
   closeDrawer: $('closeDrawer'),
   geoBtn: $('geoBtn'),
   geoStatus: $('geoStatus'),
   sortSelect: $('sortSelect'),
-  storeList: $('storeList')
+  storeList: $('storeList'),
+  selfieBackdrop: $('selfieBackdrop'),
+  selfieModal: $('selfieModal'),
+  closeSelfie: $('closeSelfie'),
+  selfieView: $('selfieView'),
+  selfieVideo: $('selfieVideo'),
+  selfieStatus: $('selfieStatus'),
+  selfieSpinner: $('selfieSpinner'),
+  selfieStatusText: $('selfieStatusText'),
+  selfieShot: $('selfieShot'),
+  selfieCancel: $('selfieCancel'),
+  selfieUploadFallback: $('selfieUploadFallback')
 };
 
 /* ---------- Состояние ---------- */
@@ -122,67 +128,62 @@ const state = {
   catalog: {},
   ids: [],
   activeId: null,
-  tunes: new Map(),
-  loaded: new Map(),
-  pending: new Map(),
-  failed: new Set(),
-  buttons: new Map(),
-  token: 0,
-  modelLoading: true,
-  modelError: false,
-  placement: null,
+  refs: new Map(),
+  loadingCatalog: true,
+  photo: null,
+  photoBusy: false,
+  result: null,
+  loading: false,
+  error: null,
+  requestSeq: 0,
+  activeRequest: null,
+  compareView: 'slider',
+  compare: 50,
+  compareDragging: false,
+  comparePointerId: null,
+  drawerOpen: false,
+  drawerTrigger: null,
   userCoords: null,
   geoBusy: false,
   geoError: '',
-  drawerOpen: false,
-  drawerTrigger: null
-};
-
-const cam = {
-  active: false,
-  starting: false,
-  ready: false,
-  stream: null,
-  runId: 0,
-  raf: 0,
-  lastVideoTime: -1,
-  lastSeenAt: 0,
-  faceFound: false,
-  missCount: 0,
-  trackingError: false,
-  trackingErrorLogged: false,
-  error: null
-};
-
-let landmarker = null;
-let landmarkerPromise = null;
-let hintSignature = '';
-
-const media = {
-  lastVideoWidth: 0,
-  lastVideoHeight: 0
+  selfieOpen: false,
+  selfieTrigger: null,
+  selfieStream: null,
+  selfieStarting: false,
+  selfieReady: false,
+  selfieError: '',
+  selfieSession: 0
 };
 
 /* ---------- Утилиты ---------- */
 
+class TryOnError extends Error {
+  constructor(message, code, status) {
+    super(message);
+    this.name = 'TryOnError';
+    this.code = code || 'tryon_error';
+    this.status = status || 0;
+  }
+}
+
 const clamp = (value, min, max) => Math.min(Math.max(value, min), max);
-const toFinite = (value, fallback) => {
+
+function toFinite(value, fallback) {
   const number = Number(value);
   return Number.isFinite(number) ? number : fallback;
-};
-const prefersReducedMotion = () =>
-  typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
+function prefersReducedMotion() {
+  return (
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  );
+}
 
 const priceFormatter = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 0 });
 
 function formatPrice(value) {
   return priceFormatter.format(value);
-}
-
-function formatDistance(km) {
-  if (!Number.isFinite(km)) return '';
-  if (km < 1) return `${Math.max(0, Math.round(km * 1000))} м`;
-  return `${km.toFixed(1).replace('.', ',')} км`;
 }
 
 function plural(count, one, few, many) {
@@ -191,6 +192,12 @@ function plural(count, one, few, many) {
   if (mod10 === 1 && mod100 !== 11) return one;
   if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return few;
   return many;
+}
+
+function formatDistance(km) {
+  if (!Number.isFinite(km)) return '';
+  if (km < 1) return `${Math.max(0, Math.round(km * 1000))} м`;
+  return `${km.toFixed(1).replace('.', ',')} км`;
 }
 
 function haversineKm(lat1, lng1, lat2, lng2) {
@@ -211,178 +218,52 @@ function createElement(tag, className, text) {
   return node;
 }
 
-function normalizeTune(raw) {
-  const source = raw && typeof raw === 'object' ? raw : {};
-  return {
-    scale: clamp(toFinite(source.scale, 1), TUNE_LIMITS.scale[0], TUNE_LIMITS.scale[1]),
-    y: clamp(toFinite(source.y, 0), TUNE_LIMITS.y[0], TUNE_LIMITS.y[1]),
-    z: clamp(toFinite(source.z, 0), TUNE_LIMITS.z[0], TUNE_LIMITS.z[1])
-  };
+function getConfig() {
+  const config = window.OCHI_CONFIG;
+  return config && typeof config === 'object' ? config : {};
 }
 
-/* ---------- Three.js ---------- */
-
-const renderer = new THREE.WebGLRenderer({
-  canvas: els.canvas,
-  alpha: true,
-  antialias: true,
-  powerPreference: 'high-performance'
-});
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-renderer.setClearColor(0x000000, 0);
-renderer.outputColorSpace = THREE.SRGBColorSpace;
-renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.0;
-
-const scene = new THREE.Scene();
-const camera = new THREE.PerspectiveCamera(MEDIAPIPE_VFOV, 1, 1, 10000);
-
-// Мягкие студийные отражения — без них чёрные оправы выглядят плоскими.
-try {
-  const pmrem = new THREE.PMREMGenerator(renderer);
-  const environment = new RoomEnvironment();
-  scene.environment = pmrem.fromScene(environment, 0.04).texture;
-  environment.dispose();
-  pmrem.dispose();
-} catch (err) {
-  console.warn('[OCHI] Не удалось подготовить окружение для материалов:', err);
+function getEndpoint() {
+  return window.OCHI_CONFIG?.tryOnEndpoint || '/api/try-on';
 }
 
-scene.add(new THREE.HemisphereLight(0xffffff, 0x3a3a3c, 0.45));
+function getMaxImageSide() {
+  return Math.round(clamp(toFinite(getConfig().maxImageSide, DEFAULT_MAX_SIDE), 512, 4096));
+}
 
-const keyLight = new THREE.DirectionalLight(0xffffff, 2.0);
-keyLight.position.set(1.5, 2, 6);
-scene.add(keyLight);
+function getJpegQuality() {
+  return clamp(toFinite(getConfig().jpegQuality, DEFAULT_JPEG_QUALITY), 0.5, 0.95);
+}
 
-const fillLight = new THREE.DirectionalLight(0xffffff, 0.8);
-fillLight.position.set(-4, -1, 4);
-scene.add(fillLight);
+function getRequestTimeout() {
+  return clamp(toFinite(getConfig().requestTimeoutMs, DEFAULT_TIMEOUT_MS), 15000, 300000);
+}
 
-const anchor = new THREE.Group();
-anchor.visible = false;
-const modelSlot = new THREE.Group();
-anchor.add(modelSlot);
-scene.add(anchor);
+function getAngleHint() {
+  const value = els.angleSelect.value;
+  return Object.prototype.hasOwnProperty.call(ANGLE_INSTRUCTIONS, value) ? value : 'auto';
+}
 
-const pose = {
-  pos: new THREE.Vector3(0, 0, -60),
-  quat: new THREE.Quaternion(),
-  scale: new THREE.Vector3(1, 1, 1),
-  targetPos: new THREE.Vector3(),
-  targetQuat: new THREE.Quaternion(),
-  targetScale: new THREE.Vector3(1, 1, 1),
-  initialized: false,
-  lastFrame: 0
-};
+function resolveAssetUrl(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return '';
 
-const tmpMatrix = new THREE.Matrix4();
-const tmpEye = new THREE.Vector3();
-
-const loader = new GLTFLoader();
-
-/* ---------- Статус и подсказка в шапке ---------- */
-
-function updateStatusUI() {
-  let text = 'Готово';
-  let tone = 'ready';
-
-  if (cam.starting) {
-    text = 'Запуск камеры…';
-    tone = 'loading';
-  } else if (cam.active) {
-    if (state.modelLoading) {
-      text = 'Загрузка 3D…';
-      tone = 'loading';
-    } else if (!cam.ready) {
-      text = 'Подготовка…';
-      tone = 'loading';
-    } else if (state.modelError) {
-      text = 'Модель недоступна';
-      tone = 'error';
-    } else if (cam.trackingError) {
-      text = 'Сбой трекинга';
-      tone = 'error';
-    } else if (!cam.faceFound) {
-      text = 'Ищу лицо…';
-      tone = 'searching';
-    } else {
-      text = 'Лицо в кадре';
-      tone = 'active';
+  try {
+    if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(raw)) {
+      return new URL(raw, document.baseURI).href;
     }
-  } else if (cam.error) {
-    text = cam.error.status;
-    tone = 'error';
-  } else if (state.modelLoading) {
-    text = 'Загрузка 3D…';
-    tone = 'loading';
-  } else if (state.modelError) {
-    text = 'Модель недоступна';
-    tone = 'error';
+    if (
+      raw.startsWith('/') ||
+      raw.startsWith('./') ||
+      raw.startsWith('../') ||
+      raw.startsWith('assets/')
+    ) {
+      return new URL(raw, document.baseURI).href;
+    }
+    return new URL(raw, ASSET_BASE).href;
+  } catch {
+    return '';
   }
-
-  if (els.statusText.textContent !== text) els.statusText.textContent = text;
-  if (els.status.dataset.state !== tone) els.status.dataset.state = tone;
-  if (els.status.title !== text) els.status.title = text;
-}
-
-function setHint(tone, title, text, loading) {
-  const signature = `${tone}|${title}|${text}|${loading ? 1 : 0}`;
-  if (signature === hintSignature) return;
-  hintSignature = signature;
-  els.hint.hidden = false;
-  els.hint.dataset.tone = tone;
-  els.hintTitle.textContent = title;
-  els.hintText.textContent = text;
-  els.hintSpinner.hidden = !loading;
-}
-
-function hideHint() {
-  if (hintSignature === 'hidden') return;
-  hintSignature = 'hidden';
-  els.hint.hidden = true;
-}
-
-function updateHintUI() {
-  if (cam.starting) {
-    setHint('loading', 'Запуск камеры…', 'Разрешите доступ к камере в браузере', true);
-    return;
-  }
-  if (cam.error) {
-    setHint('error', cam.error.status, cam.error.text, false);
-    return;
-  }
-  if (state.modelLoading) {
-    setHint('loading', 'Загрузка 3D-модели…', 'Секунду, готовим оправу', true);
-    return;
-  }
-  if (state.modelError) {
-    setHint('error', 'Модель недоступна', 'Выберите другую оправу — остальные модели продолжат работать', false);
-    return;
-  }
-  if (!cam.active) {
-    setHint('idle', 'Камера выключена', 'Нажмите «Включить камеру» и наведите её на лицо', false);
-    return;
-  }
-  if (!cam.ready) {
-    setHint('loading', 'Готовим трекинг лица…', 'Загружаем MediaPipe Face Landmarker', true);
-    return;
-  }
-  if (cam.trackingError) {
-    setHint('error', 'Сбой трекинга', 'Попробуйте остановить и снова включить камеру', false);
-    return;
-  }
-  if (!cam.faceFound) {
-    setHint('idle', 'Ищем лицо…', 'Встаньте по центру кадра и смотрите в камеру', false);
-    return;
-  }
-  hideHint();
-}
-
-function setFaceFound(found) {
-  if (cam.faceFound === found) return;
-  cam.faceFound = found;
-  updateStatusUI();
-  updateHintUI();
 }
 
 /* ---------- Каталог ---------- */
@@ -406,17 +287,162 @@ function normalizeStore(raw) {
 function normalizeCatalog(raw) {
   const result = {};
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return result;
+
   for (const [id, item] of Object.entries(raw)) {
-    if (!item || typeof item !== 'object' || typeof item.glb !== 'string' || !item.glb.trim()) continue;
+    if (!item || typeof item !== 'object') continue;
+    const preview = typeof item.preview === 'string' ? item.preview.trim() : '';
+    const glb = typeof item.glb === 'string' ? item.glb.trim() : '';
+    if (!preview && !glb) continue;
+
+    const subtitle = typeof item.subtitle === 'string' ? item.subtitle.trim() : '';
     result[id] = {
-      title: typeof item.title === 'string' && item.title.trim() ? item.title : id,
-      subtitle: typeof item.subtitle === 'string' ? item.subtitle : '',
-      glb: item.glb.trim(),
-      tune: normalizeTune(item.tune),
+      id,
+      title: typeof item.title === 'string' && item.title.trim() ? item.title.trim() : id,
+      material: typeof item.material === 'string' && item.material.trim() ? item.material.trim() : subtitle,
+      subtitle,
+      glb,
+      preview,
       stores: Array.isArray(item.stores) ? item.stores.map(normalizeStore).filter(Boolean) : []
     };
   }
+
   return result;
+}
+
+function getMinPrice(stores) {
+  const prices = stores.map((store) => store.price).filter(Number.isFinite);
+  return prices.length ? Math.min(...prices) : null;
+}
+
+function previewPlaceholder() {
+  const wrap = createElement('span', 'preview-placeholder');
+  wrap.innerHTML =
+    '<svg viewBox="0 0 96 64" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="29" cy="38" r="17"/><circle cx="67" cy="38" r="17"/><path d="M46 35c1-4 3-7 6-9M12 27L5 20M84 27l7-7M40 35c3-2 11-2 16 0"/></g></svg>';
+  return wrap;
+}
+
+function createPreviewImage(item, lazy) {
+  const src = resolveAssetUrl(item.preview);
+  if (!src) return previewPlaceholder();
+
+  const img = document.createElement('img');
+  img.alt = item.title;
+  img.decoding = 'async';
+  img.loading = lazy ? 'lazy' : 'eager';
+  img.draggable = false;
+  img.addEventListener(
+    'error',
+    () => {
+      if (img.parentNode) img.replaceWith(previewPlaceholder());
+    },
+    { once: true }
+  );
+  img.src = src;
+  return img;
+}
+
+function createModelCard(item) {
+  const card = createElement('button', 'model-card');
+  card.type = 'button';
+  card.dataset.glassesId = item.id;
+  card.setAttribute('aria-pressed', 'false');
+
+  const preview = createElement('span', 'model-preview');
+  preview.append(createPreviewImage(item, false));
+  preview.append(createElement('span', 'model-material', item.material || 'Оправа'));
+
+  const check = createElement('span', 'model-check');
+  check.setAttribute('aria-hidden', 'true');
+  check.innerHTML =
+    '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.2 6.2l2.5 2.5 5.1-5.2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  preview.append(check);
+
+  const body = createElement('span', 'model-body');
+  body.append(createElement('span', 'model-name', item.title));
+  if (item.subtitle) body.append(createElement('span', 'model-sub', item.subtitle));
+
+  const foot = createElement('span', 'model-foot');
+  const minPrice = getMinPrice(item.stores);
+  foot.append(
+    createElement(
+      'span',
+      'model-price',
+      minPrice !== null ? `от ${formatPrice(minPrice)} сом` : 'Цена по запросу'
+    )
+  );
+  body.append(foot);
+
+  card.append(preview, body);
+  card.addEventListener('click', () => selectGlasses(item.id));
+  return card;
+}
+
+function createFrameChip(item) {
+  const chip = createElement('button', 'frame-chip');
+  chip.type = 'button';
+  chip.dataset.glassesId = item.id;
+  chip.setAttribute('aria-pressed', 'false');
+
+  const preview = createElement('span', 'frame-chip-preview');
+  preview.append(createPreviewImage(item, false));
+  chip.append(preview, createElement('span', 'frame-chip-name', item.title));
+  chip.addEventListener('click', () => selectGlasses(item.id));
+  return chip;
+}
+
+function renderCatalog() {
+  state.refs.clear();
+  els.models.replaceChildren();
+  els.frameQuick.replaceChildren();
+
+  if (!state.ids.length) {
+    els.models.append(
+      createElement('div', 'catalog-loading', 'Каталог оправ пока недоступен. Попробуйте обновить страницу.')
+    );
+    els.frameQuick.append(createElement('span', 'frame-quick-loading', 'Нет доступных оправ'));
+    updateFrameSelectionUI();
+    return;
+  }
+
+  for (const id of state.ids) {
+    const item = state.catalog[id];
+    const card = createModelCard(item);
+    const chip = createFrameChip(item);
+    els.models.append(card);
+    els.frameQuick.append(chip);
+    state.refs.set(id, { card, chip });
+  }
+
+  updateFrameSelectionUI();
+}
+
+function updateFrameSelectionUI() {
+  for (const [id, refs] of state.refs) {
+    const active = id === state.activeId;
+    refs.card.classList.toggle('is-active', active);
+    refs.card.setAttribute('aria-pressed', active ? 'true' : 'false');
+    refs.chip.classList.toggle('is-active', active);
+    refs.chip.setAttribute('aria-pressed', active ? 'true' : 'false');
+  }
+
+  const item = state.activeId ? state.catalog[state.activeId] : null;
+  els.selectedFrameName.textContent = item
+    ? `${item.title}${item.material ? ` · ${item.material}` : ''}`
+    : 'Оправка не выбрана';
+  els.selectedShopsBtn.disabled = !item;
+}
+
+function applyCatalog(catalog) {
+  const previous = state.activeId;
+  state.catalog = catalog;
+  state.ids = Object.keys(catalog);
+  state.activeId = state.ids.includes(previous) ? previous : state.ids[0] || null;
+  state.loadingCatalog = false;
+
+  renderCatalog();
+  renderStores();
+  updateControlsUI();
+  renderStage();
 }
 
 async function loadCatalog() {
@@ -428,8 +454,8 @@ async function loadCatalog() {
     const response = await fetch(CATALOG_URL, { cache: 'no-store', signal: controller.signal });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     raw = await response.json();
-  } catch (err) {
-    console.warn('[OCHI] Не удалось загрузить data/stores.json, использую резервный каталог:', err);
+  } catch (error) {
+    console.warn('[OCHI] Не удалось загрузить data/stores.json, использую резервный каталог:', error);
   } finally {
     window.clearTimeout(timer);
   }
@@ -438,428 +464,789 @@ async function loadCatalog() {
   if (Object.keys(catalog).length === 0) {
     catalog = normalizeCatalog(FALLBACK_CATALOG);
   }
-
-  state.catalog = catalog;
-  state.ids = Object.keys(catalog);
-  state.activeId = state.ids[0] || null;
-  state.tunes.clear();
-  state.failed.clear();
+  applyCatalog(catalog);
 }
 
-/* ---------- Карточки моделей ---------- */
+function selectGlasses(id) {
+  if (state.loading || state.photoBusy) return;
+  if (!state.catalog[id] || id === state.activeId) return;
 
-function syncActiveModelUI() {
-  for (const [id, refs] of state.buttons) {
-    const active = id === state.activeId;
-    refs.btn.classList.toggle('is-active', active);
-    refs.btn.setAttribute('aria-pressed', active ? 'true' : 'false');
-  }
+  state.activeId = id;
+  state.error = null;
+  clearResult();
+
+  renderStores();
+  updateFrameSelectionUI();
+  updateResultStale();
+  updateControlsUI();
+  renderStage();
 }
 
-function setModelCardState(id, mode) {
-  const refs = state.buttons.get(id);
-  if (!refs) return;
-  refs.btn.dataset.state = mode;
-  refs.btn.setAttribute('aria-busy', mode === 'loading' ? 'true' : 'false');
+/* ---------- Фото и превью ---------- */
 
-  if (mode === 'loading') {
-    refs.tag.hidden = false;
-    refs.tag.dataset.tone = 'loading';
-    refs.tag.textContent = 'загрузка…';
-  } else if (mode === 'error') {
-    refs.tag.hidden = false;
-    refs.tag.dataset.tone = 'error';
-    refs.tag.textContent = 'недоступна';
-  } else {
-    refs.tag.hidden = true;
-    refs.tag.textContent = '';
-    refs.tag.removeAttribute('data-tone');
-  }
-}
+function loadImageElement(url, timeoutMs = 30000) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    let settled = false;
+    const timer = window.setTimeout(() => finish(new Error('image-timeout')), timeoutMs);
 
-function renderModelButtons() {
-  state.buttons.clear();
-  els.models.replaceChildren();
-
-  for (const id of state.ids) {
-    const item = state.catalog[id];
-    const prices = item.stores.map((store) => store.price).filter(Number.isFinite);
-    const minPrice = prices.length ? Math.min(...prices) : null;
-
-    const btn = createElement('button', 'model-btn');
-    btn.type = 'button';
-    btn.dataset.id = id;
-    btn.dataset.state = 'ready';
-    btn.setAttribute('aria-pressed', id === state.activeId ? 'true' : 'false');
-
-    const check = createElement('span', 'model-check');
-    check.setAttribute('aria-hidden', 'true');
-    check.innerHTML =
-      '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.2 6.2l2.5 2.5 5.1-5.2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-
-    const foot = createElement('span', 'model-foot');
-    if (minPrice !== null) foot.append(createElement('span', 'model-price', `от ${formatPrice(minPrice)} сом`));
-
-    const tag = createElement('span', 'model-tag');
-    tag.hidden = true;
-    foot.append(tag);
-
-    btn.append(
-      check,
-      createElement('span', 'model-name', item.title),
-      createElement('span', 'model-sub', item.subtitle),
-      foot
-    );
-    btn.addEventListener('click', () => {
-      void selectModel(id);
-    });
-
-    els.models.append(btn);
-    state.buttons.set(id, { btn, tag });
-  }
-
-  syncActiveModelUI();
-}
-
-/* ---------- Загрузка и подготовка .glb ---------- */
-
-function resolveModelUrl(value) {
-  const glb = String(value || '').trim();
-  if (!glb) throw new Error('Не указан файл модели');
-
-  if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(glb)) {
-    try {
-      return new URL(glb, document.baseURI).href;
-    } catch {
-      throw new Error(`Некорректный адрес модели: ${glb}`);
-    }
-  }
-
-  // «glasses-1.glb» — имя внутри ./assets/. Путь со слешем считаем путём от корня сайта.
-  if (glb.startsWith('/') || glb.startsWith('./') || glb.startsWith('../') || glb.includes('/')) {
-    return new URL(glb, document.baseURI).href;
-  }
-  return new URL(glb, ASSET_BASE).href;
-}
-
-async function restyleMaterial(gltf, material, isLens) {
-  const specGloss =
-    material.userData?.gltfExtensions?.KHR_materials_pbrSpecularGlossiness;
-
-  if (specGloss) {
-    // GLTFLoader в r170 уже не умеет KHR_materials_pbrSpecularGlossiness.
-    // Переносим хотя бы diffuse/glossiness в обычный PBR-материал.
-    const diffuse = Array.isArray(specGloss.diffuseFactor)
-      ? specGloss.diffuseFactor
-      : [1, 1, 1, 1];
-    const alpha = toFinite(diffuse[3], 1);
-    const gloss = clamp(toFinite(specGloss.glossinessFactor, 1), 0, 1);
-
-    const converted = new THREE.MeshStandardMaterial({
-      name: material.name || 'specGloss',
-      color: new THREE.Color().setRGB(
-        toFinite(diffuse[0], 1),
-        toFinite(diffuse[1], 1),
-        toFinite(diffuse[2], 1),
-        THREE.LinearSRGBColorSpace
-      ),
-      roughness: isLens ? 0.08 : clamp(1 - gloss, 0.14, 0.85),
-      metalness: 0,
-      side: material.side,
-      transparent: isLens || material.transparent,
-      opacity: isLens ? Math.min(alpha, 0.32) : material.transparent ? alpha : 1,
-      depthWrite: !(isLens || material.transparent),
-      envMapIntensity: isLens ? 0.9 : 0.5
-    });
-
-    if (specGloss.diffuseTexture && Number.isInteger(specGloss.diffuseTexture.index)) {
-      try {
-        const texture = await gltf.parser.getDependency('texture', specGloss.diffuseTexture.index);
-        if (texture) {
-          texture.colorSpace = THREE.SRGBColorSpace;
-          converted.map = texture;
-          converted.needsUpdate = true;
-        }
-      } catch (err) {
-        console.warn('[OCHI] Не удалось загрузить diffuse-текстуру specGloss-материала:', err);
+    function finish(error) {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      img.onload = null;
+      img.onerror = null;
+      if (error) {
+        img.src = '';
+        reject(error);
+      } else {
+        resolve(img);
       }
     }
 
-    return converted;
-  }
-
-  if (isLens) {
-    // Клон, чтобы не менять материал, который может использоваться и рамкой.
-    const lens = material.clone();
-    lens.transparent = true;
-    lens.opacity = Math.min(lens.opacity ?? 1, 0.32);
-    lens.depthWrite = false;
-    lens.side = THREE.DoubleSide;
-    if (lens.isMeshStandardMaterial) {
-      lens.roughness = Math.min(lens.roughness ?? 0.5, 0.1);
-      lens.metalness = Math.min(lens.metalness ?? 0, 0.1);
-      lens.envMapIntensity = Math.min(lens.envMapIntensity ?? 1, 0.9);
-    }
-    lens.needsUpdate = true;
-    return lens;
-  }
-
-  return material;
-}
-
-async function restyleMaterials(gltf) {
-  const cache = new Map();
-  const meshes = [];
-  gltf.scene.traverse((object) => {
-    if (object.isMesh) meshes.push(object);
+    img.decoding = 'async';
+    img.onload = () => finish(null);
+    img.onerror = () => finish(new Error('image-load'));
+    img.src = url;
   });
-
-  for (const mesh of meshes) {
-    // Оправу двигает матрица лица; не даём frustum culling спрятать её на долю секунды.
-    mesh.frustumCulled = false;
-    mesh.castShadow = false;
-    mesh.receiveShadow = false;
-
-    const materialList = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-    const lensByMesh =
-      LENS_NAME_RE.test(mesh.name || '') ||
-      LENS_NAME_RE.test(mesh.parent?.name || '');
-
-    const styled = [];
-    for (const material of materialList) {
-      if (!material) {
-        styled.push(material);
-        continue;
-      }
-      const isLens = lensByMesh || LENS_NAME_RE.test(material.name || '');
-      const cacheKey = `${material.uuid}:${isLens ? 'lens' : 'frame'}`;
-      let result = cache.get(cacheKey);
-      if (!result) {
-        result = await restyleMaterial(gltf, material, isLens);
-        cache.set(cacheKey, result);
-      }
-      styled.push(result);
-    }
-
-    mesh.material = Array.isArray(mesh.material) ? styled : styled[0];
-  }
 }
 
-async function buildModel(id) {
-  const item = state.catalog[id];
-  if (!item) throw new Error('Модель отсутствует в каталоге');
+function preparePhoto(source, name) {
+  const sourceWidth = source.naturalWidth || source.width;
+  const sourceHeight = source.naturalHeight || source.height;
+  if (!sourceWidth || !sourceHeight) throw new Error('empty-image');
 
-  const url = resolveModelUrl(item.glb);
-  const gltf = await loader.loadAsync(url);
+  const maxSide = getMaxImageSide();
+  const ratio = Math.min(1, maxSide / Math.max(sourceWidth, sourceHeight));
+  const width = Math.max(1, Math.round(sourceWidth * ratio));
+  const height = Math.max(1, Math.round(sourceHeight * ratio));
 
-  await restyleMaterials(gltf);
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const context = canvas.getContext('2d');
+  if (!context) throw new Error('canvas-unavailable');
 
-  const root = gltf.scene;
-  root.traverse((object) => {
-    if (object.isLight || object.isCamera) object.visible = false;
-  });
-  root.updateMatrixWorld(true);
+  context.fillStyle = '#ffffff';
+  context.fillRect(0, 0, width, height);
+  context.imageSmoothingEnabled = true;
+  context.imageSmoothingQuality = 'high';
+  context.drawImage(source, 0, 0, width, height);
 
-  const box = new THREE.Box3().setFromObject(root);
-  if (box.isEmpty()) throw new Error('В модели нет геометрии');
-
-  const size = box.getSize(new THREE.Vector3());
-  const center = box.getCenter(new THREE.Vector3());
-  if (!Number.isFinite(size.x) || size.x <= 0) throw new Error('Некорректный размер модели');
-
-  const normalize = new THREE.Group();
-  normalize.name = `ochi:fit:${id}`;
-  normalize.add(root);
-
-  // Масштабируем по ширине (ширина bbox = 1), центрируем X/Y по Box3.
-  // По Z ставим в ноль переднюю плоскость (max Z) — так переносица и линзы
-  // оказываются там, где мы их ждём, а дужки уходят назад.
-  const scale = 1 / size.x;
-  normalize.scale.setScalar(scale);
-  normalize.position.set(-center.x * scale, -center.y * scale, -box.max.z * scale);
-
-  const placement = new THREE.Group();
-  placement.name = `ochi:placement:${id}`;
-  placement.add(normalize);
-  return placement;
+  return {
+    dataUrl: canvas.toDataURL('image/jpeg', getJpegQuality()),
+    width,
+    height,
+    name: name || 'photo.jpg'
+  };
 }
 
-function getGlassesModel(id) {
-  if (state.loaded.has(id)) return Promise.resolve(state.loaded.get(id));
-  if (state.pending.has(id)) return state.pending.get(id);
+function setPhotoFromSource(source, name) {
+  const prepared = preparePhoto(source, name);
+  cancelActiveRequest();
+  clearResult();
 
-  const promise = buildModel(id)
-    .then((placement) => {
-      state.loaded.set(id, placement);
-      return placement;
-    })
-    .finally(() => {
-      state.pending.delete(id);
+  state.photo = prepared;
+  state.error = null;
+
+  els.sourceImage.src = prepared.dataUrl;
+  els.beforeImage.src = prepared.dataUrl;
+  applyMediaAspect();
+
+  clearPhotoNotice();
+  updateControlsUI();
+  updateResultStale();
+  renderStage();
+  scrollStageIntoView();
+}
+
+function showPhotoNotice(text, reveal = false) {
+  els.photoNotice.textContent = text || '';
+  els.photoNotice.hidden = !text;
+  if (text && reveal) {
+    els.photoNotice.scrollIntoView({
+      behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+      block: 'nearest'
     });
-
-  state.pending.set(id, promise);
-  return promise;
-}
-
-let faceOccluderPromise = null;
-
-function ensureFaceOccluder() {
-  if (faceOccluderPromise) return faceOccluderPromise;
-
-  faceOccluderPromise = (async () => {
-    try {
-      const response = await fetch(FACE_OCCLUDER_URL);
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const group = new OBJLoader().parse(await response.text());
-
-      const material = new THREE.MeshBasicMaterial({
-        colorWrite: false,
-        depthWrite: true,
-        depthTest: true,
-        side: THREE.DoubleSide
-      });
-
-      group.traverse((object) => {
-        if (!object.isMesh) return;
-        object.material = material;
-        object.renderOrder = -1;
-        object.frustumCulled = false;
-      });
-
-      group.name = 'ochi:face-occluder';
-      anchor.add(group);
-      return group;
-    } catch (err) {
-      // Файл необязательный: без него примерка работает, просто дужки
-      // не прячутся за головой при повороте.
-      console.warn('[OCHI] Occluder лица не загружен — примерка работает без него:', err);
-      return null;
-    }
-  })();
-
-  return faceOccluderPromise;
-}
-
-/* ---------- Подгонка ---------- */
-
-function getTune(id) {
-  if (!state.tunes.has(id)) {
-    state.tunes.set(id, normalizeTune(state.catalog[id]?.tune));
   }
-  return state.tunes.get(id);
 }
 
-function applyTuneToPlacement() {
-  if (!state.placement || !state.activeId) return;
-  const tune = getTune(state.activeId);
-
-  state.placement.scale.setScalar(FIT_WIDTH * FACE.width * tune.scale);
-  state.placement.position.set(
-    0,
-    FACE.eyeY - EYE_DROP + tune.y,
-    FACE.bridgeZ + LENS_GAP + tune.z
-  );
+function clearPhotoNotice() {
+  els.photoNotice.textContent = '';
+  els.photoNotice.hidden = true;
 }
 
-function updateTuneUI() {
-  const hasModel = Boolean(state.activeId && state.catalog[state.activeId]);
-  const tune = hasModel ? getTune(state.activeId) : { scale: 1, y: 0, z: 0 };
+async function handleFile(file) {
+  if (!file || state.photoBusy || state.loading) return;
 
-  els.scaleRange.disabled = !hasModel;
-  els.heightRange.disabled = !hasModel;
-  els.resetTune.disabled = !hasModel;
+  clearPhotoNotice();
 
-  els.scaleRange.value = String(tune.scale);
-  els.heightRange.value = String(tune.y);
-  els.scaleOut.textContent = `${tune.scale.toFixed(2)}×`;
-  els.heightOut.textContent = `${tune.y < 0 ? '−' : '+'}${Math.abs(tune.y).toFixed(2)} см`;
-}
-
-function onTuneInput() {
-  if (!state.activeId) return;
-  const current = getTune(state.activeId);
-  const next = normalizeTune({
-    scale: Number(els.scaleRange.value),
-    y: Number(els.heightRange.value),
-    z: current.z
-  });
-
-  state.tunes.set(state.activeId, next);
-  updateTuneUI();
-  applyTuneToPlacement();
-}
-
-function resetTune() {
-  if (!state.activeId) return;
-  state.tunes.set(state.activeId, normalizeTune(state.catalog[state.activeId]?.tune));
-  updateTuneUI();
-  applyTuneToPlacement();
-}
-
-/* ---------- Выбор модели ---------- */
-
-async function selectModel(id) {
-  const item = state.catalog[id];
-  if (!item) return;
-
-  // Повторный клик по уже выбранной и загруженной оправе ничего не ломает:
-  // модель не мигает и не перезагружается.
-  if (id === state.activeId && state.placement && state.loaded.has(id)) {
-    renderStores();
+  if (file.size > MAX_UPLOAD_BYTES) {
+    showPhotoNotice('Файл больше 25 МБ. Выберите фотографию поменьше.', true);
     return;
   }
 
-  const token = ++state.token;
-  state.activeId = id;
-  state.failed.delete(id);
-  state.modelError = false;
-  state.modelLoading = true;
-  state.placement = null;
-
-  modelSlot.clear();
-  anchor.visible = false;
-
-  for (const [otherId, refs] of state.buttons) {
-    if (otherId !== id && refs.btn.dataset.state === 'loading') {
-      setModelCardState(otherId, 'ready');
-    }
+  if (file.type && !file.type.startsWith('image/')) {
+    showPhotoNotice('Это не изображение. Выберите JPG, PNG или WebP.', true);
+    return;
   }
-  setModelCardState(id, 'loading');
-  syncActiveModelUI();
-  updateTuneUI();
-  renderStores();
-  updateStatusUI();
-  updateHintUI();
 
+  state.photoBusy = true;
+  updateControlsUI();
+
+  const objectUrl = URL.createObjectURL(file);
   try {
-    const placement = await getGlassesModel(id);
-    if (token !== state.token) return;
-
-    state.placement = placement;
-    applyTuneToPlacement();
-    modelSlot.add(placement);
-    state.modelLoading = false;
-    setModelCardState(id, 'ready');
-  } catch (err) {
-    console.error('[OCHI] Не удалось загрузить модель', id, err);
-    state.failed.add(id);
-    setModelCardState(id, 'error');
-
-    if (token === state.token) {
-      state.modelLoading = false;
-      state.modelError = true;
-      state.placement = null;
-      modelSlot.clear();
-    }
+    const image = await loadImageElement(objectUrl);
+    setPhotoFromSource(image, file.name);
+  } catch (error) {
+    console.error('[OCHI] Не удалось прочитать фото:', error);
+    showPhotoNotice('Не удалось открыть фото. Попробуйте JPG, PNG или WebP.', true);
   } finally {
-    if (token === state.token) {
-      updateStatusUI();
-      updateHintUI();
-    }
+    URL.revokeObjectURL(objectUrl);
+    state.photoBusy = false;
+    updateControlsUI();
   }
 }
 
-/* ---------- Магазины ---------- */
+function onPhotoSelected() {
+  const file = els.photoInput.files && els.photoInput.files[0];
+  els.photoInput.value = '';
+  if (file) {
+    void handleFile(file);
+  }
+}
+
+function scrollStageIntoView() {
+  if (!els.stagePanel) return;
+  els.stagePanel.scrollIntoView({
+    behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+    block: 'start'
+  });
+}
+
+/* ---------- Состояние интерфейса ---------- */
+
+function isResultStale() {
+  const result = state.result;
+  if (!result) return false;
+  return (
+    result.glassesId !== state.activeId ||
+    result.angleHint !== getAngleHint() ||
+    result.styleNote !== els.styleNote.value.trim()
+  );
+}
+
+function updateResultStale() {
+  els.resultStale.hidden = !(state.result && isResultStale());
+}
+
+function updatePhotoHint() {
+  if (state.photoBusy) {
+    els.photoHint.textContent = 'Обрабатываем фото…';
+  } else if (state.photo) {
+    els.photoHint.textContent = `Фото ${state.photo.width}×${state.photo.height} · готово к отправке.`;
+  } else {
+    els.photoHint.textContent = 'JPG, PNG или WebP · до 25 МБ. Подойдёт анфас, 3/4 и профиль.';
+  }
+}
+
+function updateControlsUI() {
+  const busy = state.loading || state.photoBusy;
+  const hasPhoto = Boolean(state.photo);
+  const hasFrame = Boolean(state.activeId && state.catalog[state.activeId]);
+
+  for (const button of els.photoActions) {
+    button.disabled = busy;
+  }
+  els.photoInput.disabled = busy;
+
+  for (const refs of state.refs.values()) {
+    refs.card.disabled = busy;
+    refs.chip.disabled = busy;
+  }
+
+  els.angleSelect.disabled = state.loading;
+  els.styleNote.disabled = state.loading;
+  els.generateBtn.disabled = state.loading || state.photoBusy || !hasPhoto || !hasFrame;
+  els.generateBtn.setAttribute('aria-busy', state.loading ? 'true' : 'false');
+  els.generateBtn.textContent = state.loading ? 'Подбираем посадку…' : 'Примерить';
+
+  updatePhotoHint();
+
+  let note = 'Фото готово к отправке.';
+  if (state.loading) note = 'Подбираем посадку…';
+  else if (state.photoBusy) note = 'Обрабатываем фото…';
+  else if (!hasPhoto) note = 'Сначала добавьте фото.';
+  else if (!hasFrame) note = 'Выберите оправу.';
+  else if (state.error) note = 'Проверьте сообщение и попробуйте снова.';
+  else if (state.result && isResultStale()) note = 'Параметры изменились — нажмите «Примерить».';
+  else if (state.result) note = 'Результат готов. Можно скачать или изменить параметры.';
+  els.generateNote.textContent = note;
+}
+
+function renderStage() {
+  const hasPhoto = Boolean(state.photo);
+  const showResult = Boolean(state.result) && !state.loading && !state.error;
+
+  els.stageEmpty.hidden = hasPhoto;
+  els.mediaFrame.hidden = !hasPhoto;
+
+  if (!hasPhoto) {
+    els.compareToolbar.hidden = true;
+    els.resultStale.hidden = true;
+    return;
+  }
+
+  els.sourceImage.hidden = showResult;
+  els.sourceBadge.hidden = showResult;
+  els.compare.hidden = !showResult;
+  els.stageLoading.hidden = !state.loading;
+  els.stageError.hidden = !(state.error && !state.loading);
+  els.compareToolbar.hidden = !showResult;
+
+  if (state.error && !state.loading) {
+    els.errorText.textContent = state.error.message;
+  }
+
+  els.mediaFrame.setAttribute('aria-busy', state.loading ? 'true' : 'false');
+
+  if (showResult) {
+    updateResultStale();
+  } else {
+    els.resultStale.hidden = true;
+  }
+}
+
+function clearResult() {
+  if (state.result?.revoke) {
+    URL.revokeObjectURL(state.result.imageUrl);
+  }
+  state.result = null;
+  els.afterImage.removeAttribute('src');
+  els.compare.hidden = true;
+  els.resultStale.hidden = true;
+  if (state.photo) {
+    els.beforeImage.src = state.photo.dataUrl;
+    els.sourceImage.src = state.photo.dataUrl;
+    applyMediaAspect();
+  }
+}
+
+/* ---------- Сравнение ---------- */
+
+function setCompare(value) {
+  const next = clamp(Math.round(Number(value) || 0), 0, 100);
+  state.compare = next;
+  els.compare.style.setProperty('--compare', `${next}%`);
+  els.compareHandle.setAttribute('aria-valuenow', String(next));
+  els.compareHandle.setAttribute('aria-valuetext', `${next}%`);
+}
+
+function updateCompareViewUI() {
+  for (const button of els.compareViewButtons) {
+    const active = button.dataset.compareView === state.compareView;
+    button.classList.toggle('is-active', active);
+    button.setAttribute('aria-pressed', active ? 'true' : 'false');
+  }
+}
+
+function applyMediaAspect() {
+  if (!state.photo) return;
+  const sourceAspect = state.photo.width / state.photo.height;
+  const sideBySide = state.compareView === 'side' && Boolean(state.result);
+  els.mediaFrame.style.aspectRatio = sideBySide
+    ? String(sourceAspect * 2)
+    : `${state.photo.width} / ${state.photo.height}`;
+}
+
+function setCompareView(view) {
+  if (!['before', 'after', 'slider', 'side'].includes(view)) return;
+  state.compareView = view;
+  els.compare.dataset.view = view;
+  els.compareHandle.tabIndex = view === 'slider' ? 0 : -1;
+  applyMediaAspect();
+  updateCompareViewUI();
+
+  if (view !== 'slider') {
+    state.compareDragging = false;
+    state.comparePointerId = null;
+  }
+}
+
+function updateCompareFromClientX(clientX) {
+  const rect = els.compare.getBoundingClientRect();
+  if (!rect.width) return;
+  setCompare(((clientX - rect.left) / rect.width) * 100);
+}
+
+function onComparePointerDown(event) {
+  if (state.compareView !== 'slider' || !state.result) return;
+  if (event.pointerType === 'mouse' && event.button !== 0) return;
+
+  state.compareDragging = true;
+  state.comparePointerId = event.pointerId;
+  try {
+    els.compare.setPointerCapture(event.pointerId);
+  } catch {
+    /* pointer capture не критичен */
+  }
+  updateCompareFromClientX(event.clientX);
+}
+
+function onComparePointerMove(event) {
+  if (!state.compareDragging || event.pointerId !== state.comparePointerId) return;
+  updateCompareFromClientX(event.clientX);
+}
+
+function onComparePointerEnd(event) {
+  if (!state.compareDragging || event.pointerId !== state.comparePointerId) return;
+  state.compareDragging = false;
+  state.comparePointerId = null;
+  try {
+    if (els.compare.hasPointerCapture(event.pointerId)) {
+      els.compare.releasePointerCapture(event.pointerId);
+    }
+  } catch {
+    /* уже отпущен */
+  }
+}
+
+function onCompareHandleKeydown(event) {
+  if (state.compareView !== 'slider') return;
+
+  const step = event.shiftKey ? 10 : 2;
+  let next = null;
+
+  if (event.key === 'ArrowLeft') next = state.compare - step;
+  else if (event.key === 'ArrowRight') next = state.compare + step;
+  else if (event.key === 'Home') next = 0;
+  else if (event.key === 'End') next = 100;
+  else return;
+
+  event.preventDefault();
+  setCompare(next);
+}
+
+/* ---------- AI-запрос ---------- */
+
+function buildTryonUserPrompt(item, angleHint, styleNote) {
+  const angle = ANGLE_INSTRUCTIONS[angleHint] || ANGLE_INSTRUCTIONS.auto;
+  const notes = styleNote.trim();
+  const material = item.material ? `, material: ${item.material}` : '';
+
+  return [
+    `Use the user's portrait as the base photo and the reference eyewear image for glassesId "${item.id}" (${item.title}${material}) as the frame to place.`,
+    `Head angle hint: ${angle}.`,
+    notes ? `Additional user request: ${notes}` : 'Additional user request: none.',
+    'Return one edited portrait that matches the input photo aspect ratio and resolution as closely as possible.'
+  ].join('\n');
+}
+
+function buildTryonPayload() {
+  const item = state.catalog[state.activeId];
+  const angleHint = getAngleHint();
+  const styleNote = els.styleNote.value.trim();
+
+  return {
+    userImage: state.photo.dataUrl,
+    glassesId: state.activeId,
+    angleHint,
+    styleNote,
+    systemPrompt: TRYON_SYSTEM_PROMPT,
+    userPrompt: buildTryonUserPrompt(item, angleHint, styleNote)
+  };
+}
+
+function extractErrorMessage(data) {
+  const raw = data?.error ?? data?.message ?? data?.detail;
+  if (typeof raw === 'string' && raw.trim()) return raw.trim();
+  if (raw && typeof raw === 'object' && typeof raw.message === 'string' && raw.message.trim()) {
+    return raw.message.trim();
+  }
+  return '';
+}
+
+async function readErrorInfo(response) {
+  let serverMessage = '';
+  let code = '';
+  try {
+    const text = await response.text();
+    if (text) {
+      try {
+        const data = JSON.parse(text);
+        serverMessage = extractErrorMessage(data);
+        if (data && typeof data.code === 'string') code = data.code;
+      } catch {
+        serverMessage = text.trim().slice(0, 300);
+      }
+    }
+  } catch {
+    /* тело ответа может быть недоступно */
+  }
+
+  const status = response.status;
+  const retryAfter = Number(response.headers.get('retry-after'));
+  let message;
+
+  if (status === 413) {
+    message = 'Фото слишком большое для сервиса. Попробуйте фотографию поменьше.';
+  } else if (status === 415) {
+    message = 'Сервис не поддерживает формат этого фото. Используйте JPG, PNG или WebP.';
+  } else if (status === 429) {
+    message =
+      Number.isFinite(retryAfter) && retryAfter > 0
+        ? `Слишком много запросов. Повторите через ${Math.ceil(retryAfter)} с.`
+        : 'Слишком много запросов. Подождите немного и нажмите «Повторить».';
+  } else if (status === 401 || status === 403) {
+    message = 'Сервис примерки отклонил запрос. Проверьте настройки backend-прокси.';
+  } else if (status === 404) {
+    message = 'Сервис примерки не найден (404). Проверьте tryOnEndpoint.';
+  } else if (status === 408 || status === 504) {
+    message = 'Сервис не ответил вовремя. Попробуйте ещё раз.';
+  } else if (status >= 500) {
+    message = 'Сервис временно недоступен. Попробуйте позже.';
+  } else if (status >= 400) {
+    message = serverMessage || 'Сервис отклонил запрос. Проверьте фото и параметры.';
+  } else {
+    message = `Сервис вернул ошибку ${status}.`;
+  }
+
+  return { message, code: code || `http_${status}`, status };
+}
+
+function extractImageCandidate(value, depth = 0) {
+  if (!value || depth > 4) return null;
+
+  if (typeof value === 'string') {
+    const text = value.trim();
+    if (!text) return null;
+    if (/^(?:data:image\/|blob:|https?:\/\/)/i.test(text)) return text;
+    if (/^(?:\/|\.{1,2}\/)/.test(text)) return text;
+    if (/\.(?:png|jpe?g|webp|gif)(?:[?#].*)?$/i.test(text)) return text;
+    if (text.length > 80 && /^[A-Za-z0-9+/=\s]+$/.test(text)) return text;
+    return null;
+  }
+
+  if (Array.isArray(value)) {
+    for (const entry of value) {
+      const candidate = extractImageCandidate(entry, depth + 1);
+      if (candidate) return candidate;
+    }
+    return null;
+  }
+
+  if (typeof value === 'object') {
+    const preferredKeys = [
+      'image',
+      'resultImage',
+      'result_image',
+      'output',
+      'imageUrl',
+      'image_url',
+      'url',
+      'dataUrl',
+      'data_url',
+      'b64_json',
+      'base64'
+    ];
+
+    for (const key of preferredKeys) {
+      if (Object.prototype.hasOwnProperty.call(value, key)) {
+        const candidate = extractImageCandidate(value[key], depth + 1);
+        if (candidate) return candidate;
+      }
+    }
+
+    for (const key of ['data', 'result', 'results', 'images', 'outputs']) {
+      if (Object.prototype.hasOwnProperty.call(value, key)) {
+        const candidate = extractImageCandidate(value[key], depth + 1);
+        if (candidate) return candidate;
+      }
+    }
+  }
+
+  return null;
+}
+
+function resolveImageCandidate(candidate, data) {
+  const text = String(candidate).trim();
+  if (!text) return null;
+
+  if (/^(?:data:image\/|blob:|https?:\/\/)/i.test(text)) return text;
+
+  if (/^(?:\/|\.{1,2}\/)/.test(text) || /\.(?:png|jpe?g|webp|gif)(?:[?#].*)?$/i.test(text)) {
+    try {
+      return new URL(text, document.baseURI).href;
+    } catch {
+      return null;
+    }
+  }
+
+  if (/^[A-Za-z0-9+/=\s]+$/.test(text)) {
+    const rawMime = data?.mimeType || data?.mime || data?.contentType || data?.content_type;
+    const mime = typeof rawMime === 'string' && /^image\//i.test(rawMime) ? rawMime : 'image/png';
+    return `data:${mime};base64,${text.replace(/\s+/g, '')}`;
+  }
+
+  return null;
+}
+
+function mimeFromImageUrl(url, fallback = 'image/jpeg') {
+  const match = /^data:(image\/[^;,]+)/i.exec(url);
+  if (match) return match[1].toLowerCase();
+  const extension = /\.(png|jpe?g|webp|gif)(?:[?#].*)?$/i.exec(url);
+  if (extension) {
+    const ext = extension[1].toLowerCase();
+    if (ext === 'png') return 'image/png';
+    if (ext === 'webp') return 'image/webp';
+    if (ext === 'gif') return 'image/gif';
+    return 'image/jpeg';
+  }
+  return fallback;
+}
+
+async function requestTryOn(payload, signal) {
+  const response = await fetch(getEndpoint(), {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json, image/*'
+    },
+    body: JSON.stringify(payload),
+    signal
+  });
+
+  if (!response.ok) {
+    const info = await readErrorInfo(response);
+    throw new TryOnError(info.message, info.code, info.status);
+  }
+
+  const contentType = (response.headers.get('content-type') || '').toLowerCase();
+
+  if (contentType.startsWith('image/')) {
+    const blob = await response.blob();
+    const objectUrl = URL.createObjectURL(blob);
+    try {
+      await loadImageElement(objectUrl);
+    } catch {
+      URL.revokeObjectURL(objectUrl);
+      throw new TryOnError('Сервис вернул повреждённое изображение. Попробуйте ещё раз.', 'bad_image');
+    }
+    return {
+      imageUrl: objectUrl,
+      revoke: true,
+      mime: blob.type || contentType.split(';')[0] || 'image/png'
+    };
+  }
+
+  let data;
+  try {
+    const text = await response.text();
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    throw new TryOnError(
+      'Сервис вернул неожиданный ответ. Проверьте формат ответа backend-прокси.',
+      'bad_response'
+    );
+  }
+
+  if (!data || typeof data !== 'object') {
+    throw new TryOnError('Сервис вернул пустой ответ. Попробуйте ещё раз.', 'empty_response');
+  }
+
+  const candidate = extractImageCandidate(data);
+  if (!candidate) {
+    const message = extractErrorMessage(data);
+    throw new TryOnError(
+      message || 'Сервис не прислал изображение. Проверьте формат ответа backend-прокси.',
+      typeof data.code === 'string' ? data.code : 'no_image'
+    );
+  }
+
+  const imageUrl = resolveImageCandidate(candidate, data);
+  if (!imageUrl) {
+    throw new TryOnError('Сервис вернул изображение в неизвестном формате.', 'bad_image');
+  }
+
+  try {
+    await loadImageElement(imageUrl);
+  } catch {
+    if (imageUrl.startsWith('blob:')) URL.revokeObjectURL(imageUrl);
+    throw new TryOnError('Сервис вернул повреждённое изображение. Попробуйте ещё раз.', 'bad_image');
+  }
+
+  return {
+    imageUrl,
+    revoke: false,
+    mime: mimeFromImageUrl(imageUrl, typeof data.mimeType === 'string' ? data.mimeType : 'image/jpeg')
+  };
+}
+
+function mapRequestError(error) {
+  if (error instanceof TryOnError) {
+    return { message: error.message, code: error.code };
+  }
+  if (error instanceof TypeError) {
+    return {
+      message:
+        'Не удалось связаться с сервисом примерки. Проверьте интернет, адрес tryOnEndpoint и CORS на backend.',
+      code: 'network'
+    };
+  }
+  return {
+    message: 'Не удалось выполнить примерку. Попробуйте ещё раз.',
+    code: 'unknown'
+  };
+}
+
+function cancelActiveRequest() {
+  const request = state.activeRequest;
+  if (!request) return;
+
+  request.canceled = true;
+  request.controller.abort();
+  state.activeRequest = null;
+
+  if (state.loading) {
+    state.requestSeq += 1;
+    state.loading = false;
+    state.error = null;
+    updateControlsUI();
+    renderStage();
+  }
+}
+
+async function generateTryOn() {
+  if (state.loading || state.photoBusy) return;
+  if (!state.photo) {
+    showPhotoNotice('Сначала добавьте фото.', true);
+    updateControlsUI();
+    return;
+  }
+
+  const item = state.catalog[state.activeId];
+  if (!item) {
+    updateControlsUI();
+    return;
+  }
+
+  cancelActiveRequest();
+  clearResult();
+
+  state.error = null;
+  state.loading = true;
+
+  const requestId = ++state.requestSeq;
+  const controller = new AbortController();
+  const request = {
+    id: requestId,
+    controller,
+    canceled: false,
+    timedOut: false
+  };
+  state.activeRequest = request;
+
+  const payload = buildTryonPayload();
+  updateControlsUI();
+  renderStage();
+  scrollStageIntoView();
+
+  const timeoutId = window.setTimeout(() => {
+    if (state.activeRequest !== request) return;
+    request.timedOut = true;
+    controller.abort();
+  }, getRequestTimeout());
+
+  try {
+    const result = await requestTryOn(payload, controller.signal);
+
+    if (request.id !== state.requestSeq || request.canceled) {
+      if (result.revoke) URL.revokeObjectURL(result.imageUrl);
+      return;
+    }
+
+    state.loading = false;
+    state.error = null;
+    state.result = {
+      ...result,
+      glassesId: state.activeId,
+      angleHint: payload.angleHint,
+      styleNote: payload.styleNote,
+      createdAt: Date.now()
+    };
+
+    if (state.photo) els.beforeImage.src = state.photo.dataUrl;
+    els.afterImage.src = state.result.imageUrl;
+
+    setCompare(50);
+    setCompareView('slider');
+    updateControlsUI();
+    renderStage();
+    updateResultStale();
+  } catch (error) {
+    if (request.id !== state.requestSeq || request.canceled) return;
+
+    state.loading = false;
+    if (request.timedOut || error?.name === 'AbortError') {
+      state.error = {
+        message: 'Сервис не ответил вовремя. Попробуйте ещё раз.',
+        code: 'timeout'
+      };
+    } else {
+      state.error = mapRequestError(error);
+    }
+
+    console.error('[OCHI] Ошибка запроса примерки:', error);
+    updateControlsUI();
+    renderStage();
+  } finally {
+    window.clearTimeout(timeoutId);
+    if (state.activeRequest === request) state.activeRequest = null;
+  }
+}
+
+function extensionFromMime(mime) {
+  if (/png/i.test(mime)) return 'png';
+  if (/webp/i.test(mime)) return 'webp';
+  if (/gif/i.test(mime)) return 'gif';
+  return 'jpg';
+}
+
+function triggerDownload(href, filename) {
+  const link = document.createElement('a');
+  link.href = href;
+  link.download = filename;
+  link.rel = 'noopener';
+  document.body.append(link);
+  link.click();
+  link.remove();
+}
+
+async function downloadResult() {
+  const result = state.result;
+  if (!result) return;
+
+  const extension = extensionFromMime(result.mime || mimeFromImageUrl(result.imageUrl));
+  const filename = `ochi-${result.glassesId}-${Date.now()}.${extension}`;
+
+  if (result.imageUrl.startsWith('data:') || result.imageUrl.startsWith('blob:')) {
+    triggerDownload(result.imageUrl, filename);
+    return;
+  }
+
+  try {
+    const response = await fetch(result.imageUrl, { mode: 'cors' });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const blob = await response.blob();
+    const objectUrl = URL.createObjectURL(blob);
+    triggerDownload(objectUrl, filename);
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 10000);
+  } catch {
+    window.open(result.imageUrl, '_blank', 'noopener,noreferrer');
+  }
+}
+
+/* ---------- Геолокация и шторка ---------- */
 
 function mapsRouteUrl(store) {
   if (store.lat !== null && store.lng !== null) {
@@ -950,9 +1337,9 @@ function renderStores() {
 
   if (!item) {
     els.drawerTitle.textContent = 'Где купить';
-    els.drawerMeta.textContent = 'Нет данных о моделях';
+    els.drawerMeta.textContent = 'Выберите оправу';
     els.storeList.replaceChildren(
-      createElement('li', 'store-empty', 'Каталог магазинов пока недоступен.')
+      createElement('li', 'store-empty', 'Сначала выберите оправу в каталоге.')
     );
     updateGeoUI();
     return;
@@ -1035,56 +1422,17 @@ function requestGeolocation() {
   );
 }
 
-/* ---------- Шторка ---------- */
+/* ---------- Модальные окна и фокус ---------- */
 
-function updateDrawerTriggers() {
-  const expanded = state.drawerOpen ? 'true' : 'false';
-  els.shopsNavBtn.setAttribute('aria-expanded', expanded);
-  els.heroShopsBtn.setAttribute('aria-expanded', expanded);
-}
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), select:not([disabled]), textarea:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
-function openDrawer(trigger) {
-  if (state.drawerOpen) return;
-
-  state.drawerOpen = true;
-  state.drawerTrigger = trigger || document.activeElement;
-
-  renderStores();
-  els.drawer.hidden = false;
-  els.drawerBackdrop.hidden = false;
-  document.body.classList.add('is-locked');
-  updateDrawerTriggers();
-
-  window.requestAnimationFrame(() => {
-    if (state.drawerOpen) els.closeDrawer.focus({ preventScroll: true });
-  });
-}
-
-function closeDrawer() {
-  if (!state.drawerOpen) return;
-
-  state.drawerOpen = false;
-  els.drawer.hidden = true;
-  els.drawerBackdrop.hidden = true;
-  document.body.classList.remove('is-locked');
-  updateDrawerTriggers();
-
-  const trigger = state.drawerTrigger;
-  state.drawerTrigger = null;
-  if (trigger && typeof trigger.focus === 'function' && trigger.isConnected) {
-    trigger.focus({ preventScroll: true });
-  }
-}
-
-function onDrawerKeydown(event) {
+function trapFocus(event, container) {
   if (event.key !== 'Tab') return;
 
-  const focusable = Array.from(
-    els.drawer.querySelectorAll(
-      'a[href], button:not([disabled]), select:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])'
-    )
-  ).filter((node) => node.offsetParent !== null);
-
+  const focusable = Array.from(container.querySelectorAll(FOCUSABLE_SELECTOR)).filter(
+    (node) => node.offsetParent !== null
+  );
   if (!focusable.length) return;
 
   const first = focusable[0];
@@ -1099,61 +1447,76 @@ function onDrawerKeydown(event) {
   }
 }
 
-/* ---------- Камера ---------- */
-
-function updateCameraButtons() {
-  els.camBtn.hidden = cam.active;
-  els.camBtn.disabled = cam.starting;
-  els.stopBtn.hidden = !cam.active;
-  els.stopBtn.disabled = cam.starting;
-  els.heroStartBtn.disabled = cam.starting || cam.active;
-  els.heroStartBtn.textContent = cam.active ? 'Камера включена' : 'Включить камеру';
+function syncBodyLock() {
+  document.body.classList.toggle('is-locked', state.drawerOpen || state.selfieOpen);
 }
 
-function cameraErrorInfo(error) {
-  switch (error?.name) {
-    case 'NotAllowedError':
-    case 'SecurityError':
-      return {
-        status: 'Нет доступа к камере',
-        text: 'Разрешите доступ к камере в настройках браузера и попробуйте снова.'
-      };
-    case 'NotFoundError':
-    case 'DevicesNotFoundError':
-      return {
-        status: 'Камера не найдена',
-        text: 'Подключите камеру или откройте сайт на устройстве с камерой.'
-      };
-    case 'NotReadableError':
-    case 'TrackStartError':
-      return {
-        status: 'Камера занята',
-        text: 'Камера уже используется другим приложением. Закройте его и попробуйте снова.'
-      };
-    case 'OverconstrainedError':
-    case 'ConstraintNotSatisfiedError':
-      return {
-        status: 'Камера не подошла',
-        text: 'Не удалось подобрать параметры камеры. Попробуйте ещё раз.'
-      };
-    default:
-      return {
-        status: 'Ошибка камеры',
-        text: 'Не удалось запустить камеру. Проверьте разрешения и попробуйте ещё раз.'
-      };
+function updateDrawerTriggers() {
+  for (const button of document.querySelectorAll('[aria-controls="drawer"]')) {
+    button.setAttribute('aria-expanded', state.drawerOpen ? 'true' : 'false');
   }
 }
 
-async function openCameraStream() {
+function openDrawer(trigger) {
+  if (state.drawerOpen) return;
+
+  state.drawerOpen = true;
+  state.drawerTrigger = trigger || document.activeElement;
+
+  renderStores();
+  els.drawer.hidden = false;
+  els.drawerBackdrop.hidden = false;
+  syncBodyLock();
+  updateDrawerTriggers();
+
+  window.requestAnimationFrame(() => {
+    if (state.drawerOpen) els.closeDrawer.focus({ preventScroll: true });
+  });
+}
+
+function closeDrawer() {
+  if (!state.drawerOpen) return;
+
+  state.drawerOpen = false;
+  els.drawer.hidden = true;
+  els.drawerBackdrop.hidden = true;
+  syncBodyLock();
+  updateDrawerTriggers();
+
+  const trigger = state.drawerTrigger;
+  state.drawerTrigger = null;
+  if (trigger && typeof trigger.focus === 'function' && trigger.isConnected) {
+    trigger.focus({ preventScroll: true });
+  }
+}
+
+/* ---------- Селфи-камера ---------- */
+
+function cameraErrorMessage(error) {
+  switch (error?.name) {
+    case 'NotAllowedError':
+    case 'SecurityError':
+      return 'Доступ к камере запрещён. Разрешите его в настройках браузера или загрузите фото файлом.';
+    case 'NotFoundError':
+    case 'DevicesNotFoundError':
+      return 'Камера не найдена. Загрузите фото файлом.';
+    case 'NotReadableError':
+    case 'TrackStartError':
+      return 'Камера уже используется другим приложением.';
+    case 'OverconstrainedError':
+    case 'ConstraintNotSatisfiedError':
+      return 'Не удалось подобрать параметры камеры.';
+    default:
+      return 'Не удалось запустить камеру. Загрузите фото файлом.';
+  }
+}
+
+async function getUserMediaStream() {
   const attempts = [
     {
       audio: false,
       video: {
         facingMode: { ideal: 'user' },
-        // Задаём только ширину: если вместе с ней попросить ландшафтную
-        // высоту, браузер на портретной камере обрежет кадр по бокам
-        // (и может отрезать лицо). Без height соотношение сторон остаётся
-        // родным для камеры, а resize() сам подгонит FOV под object-fit: cover.
         width: { ideal: 1280 },
         frameRate: { ideal: 30 }
       }
@@ -1166,511 +1529,362 @@ async function openCameraStream() {
   for (const constraints of attempts) {
     try {
       return await navigator.mediaDevices.getUserMedia(constraints);
-    } catch (err) {
-      lastError = err;
+    } catch (error) {
+      lastError = error;
       if (
-        err?.name === 'NotAllowedError' ||
-        err?.name === 'SecurityError' ||
-        err?.name === 'NotFoundError' ||
-        err?.name === 'DevicesNotFoundError'
+        error?.name === 'NotAllowedError' ||
+        error?.name === 'SecurityError' ||
+        error?.name === 'NotFoundError' ||
+        error?.name === 'DevicesNotFoundError'
       ) {
         break;
       }
     }
   }
-  throw lastError || new Error('Не удалось открыть камеру');
+  throw lastError || new Error('camera-unavailable');
 }
 
-function stopCamera() {
-  cam.runId++;
-  const stream = cam.stream;
-  cam.stream = null;
-  cam.active = false;
-  cam.starting = false;
-  cam.ready = false;
-  cam.faceFound = false;
-  cam.missCount = 0;
-  cam.lastVideoTime = -1;
-  cam.lastSeenAt = 0;
-  cam.trackingError = false;
-  cam.trackingErrorLogged = false;
-
-  if (cam.raf) {
-    window.cancelAnimationFrame(cam.raf);
-    cam.raf = 0;
-  }
-
-  pose.initialized = false;
-  pose.lastFrame = 0;
+function stopSelfieStream() {
+  const stream = state.selfieStream;
+  state.selfieStream = null;
+  state.selfieReady = false;
 
   if (stream) {
     stream.getTracks().forEach((track) => track.stop());
   }
-  els.video.pause();
-  els.video.srcObject = null;
 
-  anchor.visible = false;
-  renderer.clear();
-
-  updateCameraButtons();
-  updateStatusUI();
-  updateHintUI();
+  els.selfieVideo.pause();
+  els.selfieVideo.srcObject = null;
 }
 
-async function initLandmarker() {
-  if (landmarker) return landmarker;
-  if (landmarkerPromise) return landmarkerPromise;
+function updateSelfieUI() {
+  const ready = Boolean(
+    state.selfieOpen &&
+      state.selfieReady &&
+      !state.selfieStarting &&
+      !state.selfieError
+  );
 
-  landmarkerPromise = (async () => {
-    // MediaPipe грузится только при первом запуске камеры.
-    const mediapipe = await import(MEDIAPIPE_MODULE_URL);
-    const vision = await mediapipe.FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_URL);
+  els.selfieShot.disabled = !ready;
+  els.selfieUploadFallback.hidden = !state.selfieError;
 
-    const options = (delegate) => ({
-      baseOptions: {
-        modelAssetPath: FACE_MODEL_URL,
-        delegate
-      },
-      runningMode: 'VIDEO',
-      numFaces: 1,
-      outputFaceBlendshapes: false,
-      outputFacialTransformationMatrixes: true
-    });
-
-    let instance;
-    try {
-      instance = await mediapipe.FaceLandmarker.createFromOptions(vision, options('GPU'));
-    } catch (gpuError) {
-      console.warn('[OCHI] GPU-делегат MediaPipe недоступен, переключаюсь на CPU:', gpuError);
-      instance = await mediapipe.FaceLandmarker.createFromOptions(vision, options('CPU'));
-    }
-
-    landmarker = instance;
-    return instance;
-  })().finally(() => {
-    landmarkerPromise = null;
-  });
-
-  return landmarkerPromise;
-}
-
-async function startCamera() {
-  if (cam.active || cam.starting) return;
-
-  if (!navigator.mediaDevices?.getUserMedia) {
-    cam.error = {
-      status: 'Камера недоступна',
-      text: 'Для доступа к камере откройте сайт по HTTPS или через localhost.'
-    };
-    updateStatusUI();
-    updateHintUI();
-    return;
+  if (state.selfieError) {
+    els.selfieStatus.hidden = false;
+    els.selfieSpinner.hidden = true;
+    els.selfieStatusText.textContent = state.selfieError;
+  } else if (state.selfieStarting) {
+    els.selfieStatus.hidden = false;
+    els.selfieSpinner.hidden = false;
+    els.selfieStatusText.textContent = 'Запускаем камеру…';
+  } else if (!state.selfieReady) {
+    els.selfieStatus.hidden = false;
+    els.selfieSpinner.hidden = false;
+    els.selfieStatusText.textContent = 'Готовим предпросмотр…';
+  } else {
+    els.selfieStatus.hidden = true;
   }
+}
 
-  const runId = ++cam.runId;
-  cam.starting = true;
-  cam.error = null;
-  cam.trackingError = false;
-  cam.trackingErrorLogged = false;
-  updateCameraButtons();
-  updateStatusUI();
-  updateHintUI();
-
-  document.getElementById('tryon')?.scrollIntoView({
-    behavior: prefersReducedMotion() ? 'auto' : 'smooth',
-    block: 'center'
-  });
-
-  // Запускаем загрузку MediaPipe параллельно с запросом камеры, но НЕ ждём её
-  // перед getUserMedia: на iOS Safari запрос камеры лучше делать сразу из жеста.
-  const landmarkerTask = initLandmarker();
-  landmarkerTask.catch(() => {});
+async function startSelfieStream(session) {
+  state.selfieStarting = true;
+  state.selfieError = '';
+  updateSelfieUI();
 
   let stream;
   try {
-    stream = await openCameraStream();
-  } catch (err) {
-    if (runId !== cam.runId) return;
-    cam.starting = false;
-    cam.error = cameraErrorInfo(err);
-    console.error('[OCHI] Ошибка доступа к камере:', err);
-    updateCameraButtons();
-    updateStatusUI();
-    updateHintUI();
+    stream = await getUserMediaStream();
+  } catch (error) {
+    if (session !== state.selfieSession) return;
+    state.selfieStarting = false;
+    state.selfieError = cameraErrorMessage(error);
+    updateSelfieUI();
     return;
   }
 
-  if (runId !== cam.runId) {
+  if (session !== state.selfieSession || !state.selfieOpen) {
     stream.getTracks().forEach((track) => track.stop());
     return;
   }
 
-  cam.starting = false;
-  cam.active = true;
-  cam.ready = false;
-  cam.faceFound = false;
-  cam.missCount = 0;
-  cam.lastVideoTime = -1;
-  cam.lastSeenAt = 0;
-  cam.trackingError = false;
-  cam.trackingErrorLogged = false;
-  cam.stream = stream;
-  pose.initialized = false;
-  pose.lastFrame = 0;
+  state.selfieStarting = false;
+  state.selfieError = '';
+  state.selfieReady = false;
+  state.selfieStream = stream;
 
-  stream.getVideoTracks().forEach((track) => {
-    track.addEventListener('ended', () => {
-      if (cam.stream !== stream) return;
-      cam.error = {
-        status: 'Камера остановлена',
-        text: 'Камера была отключена. Включите её снова, чтобы продолжить примерку.'
-      };
-      stopCamera();
-    });
+  const track = stream.getVideoTracks()[0];
+  if (track) {
+    track.addEventListener(
+      'ended',
+      () => {
+        if (state.selfieStream !== stream) return;
+        state.selfieError = 'Камера была отключена.';
+        stopSelfieStream();
+        updateSelfieUI();
+      },
+      { once: true }
+    );
+  }
+
+  els.selfieVideo.muted = true;
+  els.selfieVideo.playsInline = true;
+  els.selfieVideo.srcObject = stream;
+
+  try {
+    await els.selfieVideo.play();
+  } catch (error) {
+    if (session !== state.selfieSession || !state.selfieOpen) return;
+    state.selfieError = 'Не удалось запустить предпросмотр камеры.';
+    state.selfieStarting = false;
+    stopSelfieStream();
+    updateSelfieUI();
+    return;
+  }
+
+  if (session !== state.selfieSession || !state.selfieOpen) return;
+
+  if (els.selfieVideo.videoWidth > 0) {
+    state.selfieReady = true;
+  }
+  updateSelfieUI();
+}
+
+function onSelfieMetadata() {
+  if (!state.selfieOpen) return;
+  if (els.selfieVideo.videoWidth > 0 && state.selfieStream) {
+    state.selfieReady = true;
+    updateSelfieUI();
+  }
+}
+
+function openSelfie(trigger) {
+  if (state.selfieOpen || state.loading || state.photoBusy) return;
+
+  if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+    // Без камеры остаётся нативный input с capture="user".
+    els.photoInput.click();
+    return;
+  }
+
+  state.selfieOpen = true;
+  state.selfieTrigger = trigger || document.activeElement;
+  state.selfieSession += 1;
+  state.selfieError = '';
+  state.selfieStarting = true;
+  state.selfieReady = false;
+
+  els.selfieVideo.srcObject = null;
+  els.selfieModal.hidden = false;
+  els.selfieBackdrop.hidden = false;
+  syncBodyLock();
+  updateSelfieUI();
+
+  window.requestAnimationFrame(() => {
+    if (state.selfieOpen) els.closeSelfie.focus({ preventScroll: true });
   });
 
-  els.video.muted = true;
-  els.video.playsInline = true;
-  els.video.srcObject = stream;
+  void startSelfieStream(state.selfieSession);
+}
 
-  updateCameraButtons();
-  updateStatusUI();
-  updateHintUI();
+function closeSelfie() {
+  if (!state.selfieOpen) return;
+
+  state.selfieSession += 1;
+  state.selfieOpen = false;
+  state.selfieStarting = false;
+  state.selfieError = '';
+
+  stopSelfieStream();
+
+  els.selfieModal.hidden = true;
+  els.selfieBackdrop.hidden = true;
+  syncBodyLock();
+  updateSelfieUI();
+
+  const trigger = state.selfieTrigger;
+  state.selfieTrigger = null;
+  if (trigger && typeof trigger.focus === 'function' && trigger.isConnected) {
+    trigger.focus({ preventScroll: true });
+  }
+}
+
+function captureSelfie() {
+  if (!state.selfieOpen || !state.selfieReady || state.selfieError) return;
+
+  const video = els.selfieVideo;
+  const vw = video.videoWidth;
+  const vh = video.videoHeight;
+  if (!vw || !vh) return;
+
+  const viewRect = els.selfieView.getBoundingClientRect();
+  const viewAspect = viewRect.width / viewRect.height;
+  if (!Number.isFinite(viewAspect) || viewAspect <= 0) return;
+
+  let sx = 0;
+  let sy = 0;
+  let sw = vw;
+  let sh = vh;
+
+  if (vw / vh > viewAspect) {
+    sw = vh * viewAspect;
+    sx = (vw - sw) / 2;
+  } else {
+    sh = vw / viewAspect;
+    sy = (vh - sh) / 2;
+  }
+
+  const width = Math.max(1, Math.round(sw));
+  const height = Math.max(1, Math.round(sh));
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+
+  const context = canvas.getContext('2d');
+  if (!context) {
+    closeSelfie();
+    showPhotoNotice('Не удалось сделать снимок. Загрузите фото файлом.', true);
+    return;
+  }
 
   try {
-    await els.video.play();
-  } catch (err) {
-    if (runId !== cam.runId) return;
-    console.error('[OCHI] Не удалось запустить воспроизведение видео:', err);
-    cam.active = false;
-    cam.stream = null;
-    stream.getTracks().forEach((track) => track.stop());
-    els.video.srcObject = null;
-    cam.error = {
-      status: 'Ошибка видео',
-      text: 'Не удалось запустить предпросмотр камеры. Попробуйте ещё раз.'
-    };
-    updateCameraButtons();
-    updateStatusUI();
-    updateHintUI();
+    context.translate(width, 0);
+    context.scale(-1, 1);
+    context.drawImage(video, sx, sy, sw, sh, 0, 0, width, height);
+    context.setTransform(1, 0, 0, 1, 0, 0);
+  } catch (error) {
+    console.error('[OCHI] Не удалось захватить кадр:', error);
+    closeSelfie();
+    showPhotoNotice('Не удалось сделать снимок. Попробуйте ещё раз или загрузите фото файлом.', true);
     return;
   }
 
-  if (runId !== cam.runId) return;
-
-  resize();
+  closeSelfie();
 
   try {
-    landmarker = await landmarkerTask;
-  } catch (err) {
-    if (runId !== cam.runId) return;
-    console.error('[OCHI] Не удалось инициализировать трекинг лица:', err);
-    cam.error = {
-      status: 'Трекинг недоступен',
-      text: 'Не удалось загрузить модуль распознавания лица. Проверьте интернет-соединение и попробуйте снова.'
-    };
-    stopCamera();
-    return;
+    setPhotoFromSource(canvas, 'selfie.jpg');
+  } catch (error) {
+    console.error('[OCHI] Не удалось обработать селфи:', error);
+    showPhotoNotice('Не удалось обработать снимок. Попробуйте ещё раз.', true);
+    updateControlsUI();
   }
-
-  if (runId !== cam.runId || !cam.active) return;
-
-  cam.ready = true;
-  cam.lastVideoTime = -1;
-  cam.lastSeenAt = 0;
-  cam.trackingError = false;
-  cam.trackingErrorLogged = false;
-  pose.initialized = false;
-  pose.lastFrame = 0;
-
-  updateCameraButtons();
-  updateStatusUI();
-  updateHintUI();
-
-  if (!cam.raf) cam.raf = window.requestAnimationFrame(loop);
-}
-
-/* ---------- Трекинг и отрисовка ---------- */
-
-function markFaceMissing() {
-  cam.missCount += 1;
-  if (cam.missCount >= FACE_MISSES_TO_LOSE) setFaceFound(false);
-}
-
-function applyEyeCorrection(position, quaternion, scale, landmarks) {
-  if (!landmarks || landmarks.length < 363) return;
-
-  let observedX = 0;
-  let observedY = 0;
-  let count = 0;
-
-  for (const index of EYE_LANDMARK_IDS) {
-    const landmark = landmarks[index];
-    if (landmark && Number.isFinite(landmark.x) && Number.isFinite(landmark.y)) {
-      observedX += landmark.x;
-      observedY += landmark.y;
-      count += 1;
-    }
-  }
-  if (count < EYE_LANDMARK_IDS.length) return;
-
-  observedX /= count;
-  observedY /= count;
-
-  tmpEye
-    .set(0, FACE.eyeY, FACE.eyeZ)
-    .multiply(scale)
-    .applyQuaternion(quaternion)
-    .add(position);
-
-  const depth = -tmpEye.z;
-  if (!Number.isFinite(depth) || depth < 5) return;
-
-  const videoAspect = (els.video.videoWidth || 16) / (els.video.videoHeight || 9);
-  const tanHalf = Math.tan(THREE.MathUtils.degToRad(MEDIAPIPE_VFOV / 2));
-  const projectedX = 0.5 + (tmpEye.x / depth) / (2 * tanHalf * videoAspect);
-  const projectedY = 0.5 - (tmpEye.y / depth) / (2 * tanHalf);
-
-  const dx = (observedX - projectedX) * (2 * tanHalf * videoAspect) * depth;
-  const dy = -(observedY - projectedY) * (2 * tanHalf) * depth;
-
-  if (!Number.isFinite(dx) || !Number.isFinite(dy)) return;
-
-  // MediaPipe 0.10.x иногда даёт небольшое смещение canonical-модели
-  // относительно реального меша, особенно когда лицо не в центре кадра.
-  // Дотягиваем оправу по реальному центру глаз.
-  position.x += clamp(dx, -EYE_CORRECTION_LIMIT, EYE_CORRECTION_LIMIT);
-  position.y += clamp(dy, -EYE_CORRECTION_LIMIT, EYE_CORRECTION_LIMIT);
-}
-
-function snapPose() {
-  pose.pos.copy(pose.targetPos);
-  pose.quat.copy(pose.targetQuat);
-  pose.scale.copy(pose.targetScale);
-  pose.initialized = true;
-}
-
-function handleDetection(result) {
-  const data = result?.facialTransformationMatrixes?.[0]?.data;
-  if (!data || data.length !== 16) {
-    markFaceMissing();
-    return;
-  }
-
-  tmpMatrix.fromArray(data);
-  tmpMatrix.decompose(pose.targetPos, pose.targetQuat, pose.targetScale);
-
-  const { targetPos, targetScale } = pose;
-  if (
-    !Number.isFinite(targetPos.x) ||
-    !Number.isFinite(targetPos.y) ||
-    !Number.isFinite(targetPos.z) ||
-    !Number.isFinite(targetScale.x) ||
-    targetScale.x <= 0
-  ) {
-    markFaceMissing();
-    return;
-  }
-
-  applyEyeCorrection(
-    pose.targetPos,
-    pose.targetQuat,
-    pose.targetScale,
-    result.faceLandmarks?.[0]
-  );
-
-  const now = performance.now();
-  const previousSeen = cam.lastSeenAt;
-  cam.lastSeenAt = now;
-  cam.missCount = 0;
-
-  const jumped = pose.targetPos.distanceToSquared(pose.pos) > 45 * 45;
-  if (!pose.initialized || now - previousSeen > POSE_RESET_GAP_MS || jumped) {
-    snapPose();
-  }
-
-  setFaceFound(true);
-}
-
-function updatePose(now) {
-  if (!pose.initialized) {
-    anchor.visible = false;
-    return;
-  }
-
-  let dt = 0;
-  if (pose.lastFrame) {
-    dt = Math.min(Math.max((now - pose.lastFrame) / 1000, 0), 0.1);
-  }
-  pose.lastFrame = now;
-
-  if (dt > 0) {
-    pose.pos.lerp(pose.targetPos, 1 - Math.exp(-dt / SMOOTH_POS));
-    pose.quat.slerp(pose.targetQuat, 1 - Math.exp(-dt / SMOOTH_ROT));
-    pose.scale.lerp(pose.targetScale, 1 - Math.exp(-dt / SMOOTH_SCALE));
-  }
-
-  anchor.position.copy(pose.pos);
-  anchor.quaternion.copy(pose.quat);
-  anchor.scale.copy(pose.scale);
-
-  const grace = now - cam.lastSeenAt < FACE_LOST_GRACE_MS;
-  anchor.visible =
-    cam.active &&
-    cam.ready &&
-    !cam.trackingError &&
-    Boolean(state.placement) &&
-    (cam.faceFound || grace);
-}
-
-function loop(now) {
-  if (!cam.active) return;
-
-  cam.raf = window.requestAnimationFrame(loop);
-
-  const video = els.video;
-  if (video.videoWidth !== media.lastVideoWidth || video.videoHeight !== media.lastVideoHeight) {
-    media.lastVideoWidth = video.videoWidth;
-    media.lastVideoHeight = video.videoHeight;
-    if (video.videoWidth > 0) resize();
-  }
-
-  if (cam.ready && landmarker && video.readyState >= 2 && video.videoWidth > 0) {
-    if (video.currentTime !== cam.lastVideoTime) {
-      cam.lastVideoTime = video.currentTime;
-
-      try {
-        const result = landmarker.detectForVideo(video, performance.now());
-
-        if (cam.trackingError) {
-          cam.trackingError = false;
-          cam.trackingErrorLogged = false;
-          updateStatusUI();
-          updateHintUI();
-        }
-
-        handleDetection(result);
-      } catch (err) {
-        if (!cam.trackingError) {
-          cam.trackingError = true;
-          cam.trackingErrorLogged = true;
-          console.error('[OCHI] Ошибка трекинга лица:', err);
-          cam.missCount = FACE_MISSES_TO_LOSE;
-          setFaceFound(false);
-          updateStatusUI();
-          updateHintUI();
-        }
-      }
-    }
-  }
-
-  updatePose(now);
-  renderer.render(scene, camera);
-}
-
-/* ---------- Размеры и проекция ---------- */
-
-function resize() {
-  const rect = els.stage.getBoundingClientRect();
-  const width = Math.max(1, rect.width);
-  const height = Math.max(1, rect.height);
-
-  const videoWidth = els.video.videoWidth || 16;
-  const videoHeight = els.video.videoHeight || 9;
-  const stageAspect = width / height;
-  const videoAspect = videoWidth / videoHeight;
-  const tanHalf = Math.tan(THREE.MathUtils.degToRad(MEDIAPIPE_VFOV / 2));
-
-  camera.aspect = stageAspect;
-
-  // Видео растянуто object-fit: cover. Если оно выше сцены, cover обрезает
-  // верх/низ — значит, вертикальный FOV нужно сузить, иначе очки «поедут»
-  // относительно лица. Если видео шире сцены, обрезаются бока, а FOV тот же.
-  camera.fov =
-    videoAspect >= stageAspect
-      ? MEDIAPIPE_VFOV
-      : THREE.MathUtils.radToDeg(2 * Math.atan(tanHalf * (videoAspect / stageAspect)));
-  camera.updateProjectionMatrix();
-
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-  renderer.setSize(width, height, false);
 }
 
 /* ---------- События ---------- */
 
+function onSettingsChanged() {
+  if (state.loading) return;
+  if (state.error) state.error = null;
+  updateResultStale();
+  updateControlsUI();
+  renderStage();
+}
+
 function bindEvents() {
-  els.camBtn.addEventListener('click', startCamera);
-  els.heroStartBtn.addEventListener('click', startCamera);
-  els.stopBtn.addEventListener('click', stopCamera);
+  document.addEventListener('click', (event) => {
+    if (!(event.target instanceof Element)) return;
+    const trigger = event.target.closest('[data-action]');
+    if (!trigger || trigger.disabled) return;
+
+    if (trigger.dataset.action === 'upload') {
+      els.photoInput.click();
+    } else if (trigger.dataset.action === 'selfie') {
+      openSelfie(trigger);
+    }
+  });
+
+  els.photoInput.addEventListener('change', onPhotoSelected);
+
+  els.generateBtn.addEventListener('click', () => {
+    void generateTryOn();
+  });
+  els.retryBtn.addEventListener('click', () => {
+    void generateTryOn();
+  });
+  els.cancelBtn.addEventListener('click', cancelActiveRequest);
+
+  els.angleSelect.addEventListener('change', onSettingsChanged);
+  els.styleNote.addEventListener('input', onSettingsChanged);
+
+  els.compareViewButtons.forEach((button) => {
+    button.addEventListener('click', () => setCompareView(button.dataset.compareView));
+  });
+
+  els.compare.addEventListener('pointerdown', onComparePointerDown);
+  els.compare.addEventListener('pointermove', onComparePointerMove);
+  els.compare.addEventListener('pointerup', onComparePointerEnd);
+  els.compare.addEventListener('pointercancel', onComparePointerEnd);
+  els.compare.addEventListener('lostpointercapture', onComparePointerEnd);
+  els.compareHandle.addEventListener('keydown', onCompareHandleKeydown);
+
+  els.downloadBtn.addEventListener('click', () => {
+    void downloadResult();
+  });
 
   els.shopsNavBtn.addEventListener('click', (event) => openDrawer(event.currentTarget));
-  els.heroShopsBtn.addEventListener('click', (event) => openDrawer(event.currentTarget));
+  els.selectedShopsBtn.addEventListener('click', (event) => openDrawer(event.currentTarget));
   els.closeDrawer.addEventListener('click', closeDrawer);
   els.drawerBackdrop.addEventListener('click', closeDrawer);
-  els.drawer.addEventListener('keydown', onDrawerKeydown);
+  els.drawer.addEventListener('keydown', (event) => trapFocus(event, els.drawer));
   els.sortSelect.addEventListener('change', renderStores);
   els.geoBtn.addEventListener('click', requestGeolocation);
 
+  els.closeSelfie.addEventListener('click', closeSelfie);
+  els.selfieCancel.addEventListener('click', closeSelfie);
+  els.selfieBackdrop.addEventListener('click', closeSelfie);
+  els.selfieShot.addEventListener('click', captureSelfie);
+  els.selfieModal.addEventListener('keydown', (event) => trapFocus(event, els.selfieModal));
+  els.selfieVideo.addEventListener('loadedmetadata', onSelfieMetadata);
+  els.selfieUploadFallback.addEventListener('click', () => {
+    closeSelfie();
+    els.photoInput.click();
+  });
+
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && state.drawerOpen) {
+    if (event.key !== 'Escape') return;
+    if (state.selfieOpen) {
+      event.preventDefault();
+      closeSelfie();
+    } else if (state.drawerOpen) {
       event.preventDefault();
       closeDrawer();
     }
   });
 
-  els.scaleRange.addEventListener('input', onTuneInput);
-  els.heightRange.addEventListener('input', onTuneInput);
-  els.resetTune.addEventListener('click', resetTune);
-
-  window.addEventListener('resize', resize);
-  window.addEventListener('orientationchange', resize);
-  els.video.addEventListener('loadedmetadata', resize);
-  els.video.addEventListener('loadeddata', resize);
-
-  if ('ResizeObserver' in window) {
-    const observer = new ResizeObserver(() => resize());
-    observer.observe(els.stage);
-  }
-
   window.addEventListener('pagehide', () => {
-    if (cam.active) stopCamera();
+    if (state.selfieOpen) closeSelfie();
   });
 }
 
 /* ---------- Старт ---------- */
 
 async function init() {
-  void ensureFaceOccluder();
-  await loadCatalog();
-  renderModelButtons();
-  updateTuneUI();
-  renderStores();
-  updateStatusUI();
-  updateHintUI();
-  resize();
+  bindEvents();
 
-  if (!state.activeId) {
-    state.modelLoading = false;
-    state.modelError = true;
-    updateStatusUI();
-    updateHintUI();
-    return;
+  // На устройствах с getUserMedia «Загрузить фото» открывает выбор файла,
+  // а камерой занимается отдельный режим «Сделать селфи». На старых
+  // браузерах без getUserMedia остаётся нативный capture="user".
+  if (navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === 'function') {
+    els.photoInput.removeAttribute('capture');
   }
 
-  await selectModel(state.activeId);
+  setCompare(50);
+  setCompareView('slider');
+  updateSelfieUI();
+  updateControlsUI();
+  renderStage();
+
+  try {
+    await loadCatalog();
+  } catch (error) {
+    console.error('[OCHI] Не удалось загрузить каталог, включаю резервный:', error);
+    applyCatalog(normalizeCatalog(FALLBACK_CATALOG));
+  }
 }
 
-bindEvents();
-updateCameraButtons();
-updateTuneUI();
-resize();
-updateStatusUI();
-updateHintUI();
-
-init().catch((err) => {
-  console.error('[OCHI] Ошибка инициализации:', err);
-  state.modelLoading = false;
-  state.modelError = true;
-  updateStatusUI();
-  updateHintUI();
+init().catch((error) => {
+  console.error('[OCHI] Критическая ошибка инициализации:', error);
+  try {
+    showPhotoNotice('Не удалось запустить интерфейс. Обновите страницу.', true);
+  } catch {
+    /* если DOM уже недоступен — остаётся только консоль */
+  }
 });
