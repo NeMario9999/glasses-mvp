@@ -1,100 +1,74 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="ru">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#ffffff">
-  <title>OCHI — Виртуальная примерка очков</title>
-
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Glasses — AR-примерка</title>
+  <link rel="stylesheet" href="styles.css" />
   <script type="importmap">
-    {
-      "imports": {
-        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.min.js",
-        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
-      }
+  {
+    "imports": {
+      "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+      "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
     }
+  }
   </script>
-
-  <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
   <header class="nav">
     <div class="nav-inner">
-      <a class="logo" href="#top">OCHI</a>
-      <nav class="nav-links" aria-label="Навигация">
+      <a href="#" class="nav-logo">◎</a>
+      <nav class="nav-links">
         <a href="#tryon">Примерка</a>
-        <a href="#catalog">Модели</a>
-        <button class="nav-link-btn" id="shopsNavBtn" type="button">Где купить</button>
+        <a href="#models">Модели</a>
+        <a href="#stores">Где купить</a>
       </nav>
-      <span class="status-badge" id="status">Готово</span>
     </div>
   </header>
 
-  <main id="top">
+  <main>
     <section class="hero">
-      <p class="hero-kicker">AR-примерочная</p>
-      <h1>Очки</h1>
-      <p class="hero-sub">Примеряйте 3D-оправы в реальном времени прямо в браузере и находите лучшие цены рядом с вами.</p>
+      <p class="eyebrow">AR-технологии</p>
+      <h1>Примеричная<br />реальность.</h1>
+      <p class="subtitle">
+        Примеряйте 3D-оправы в реальном времени прямо в браузере
+        и находите лучшие цены рядом с вами.
+      </p>
       <div class="hero-actions">
-        <button class="btn btn-primary" id="heroStartBtn" type="button">Включить камеру</button>
-        <button class="btn btn-outline" id="heroShopsBtn" type="button">Где купить</button>
+        <a href="#tryon" class="btn btn-primary">Включить камеру</a>
+        <a href="#stores" class="btn btn-secondary">Где купить</a>
       </div>
     </section>
 
-    <section class="tryon-section" id="tryon">
-      <div class="viewport-card">
-        <div class="stage">
-          <video id="camera" playsinline muted autoplay></video>
-          <canvas id="gl"></canvas>
-
-          <div class="stage-placeholder" id="hint">
-            <p class="placeholder-title">Камера выключена</p>
-            <p class="placeholder-text">Нажмите «Включить камеру» и наведите её на лицо</p>
-          </div>
+    <section id="tryon" class="section">
+      <h2 class="section-title">Примерка</h2>
+      <div class="viewer-wrap">
+        <div class="viewer-stage" id="viewerStage">
+          <video id="video" autoplay playsinline muted></video>
+          <canvas id="overlay"></canvas>
         </div>
-
-        <div class="viewport-bar">
-          <div class="bar-left">
-            <button class="btn btn-primary btn-sm" id="camBtn" type="button">Включить камеру</button>
-            <button class="btn btn-outline btn-sm" id="stopBtn" type="button" hidden>Остановить</button>
+        <div class="viewer-controls">
+          <button id="startCam" class="btn btn-primary">Включить камеру</button>
+          <div class="model-switcher">
+            <button class="model-btn active" data-model="assets/glasses-1.glb">Модель 1</button>
+            <button class="model-btn" data-model="assets/glasses-2.glb">Модель 2</button>
           </div>
-
-          <label class="scale-control">
-            <span>Размер</span>
-            <input id="scaleRange" type="range" min="0.7" max="1.4" step="0.02" value="1">
-          </label>
+          <p class="hint" id="hint">Нажмите «Включить камеру» и разрешите доступ.</p>
         </div>
       </div>
     </section>
 
-    <section class="catalog-section" id="catalog">
-      <h2>Выберите оправу</h2>
-      <div class="models-grid" id="models"></div>
+    <section id="stores" class="section section-alt">
+      <h2 class="section-title">Где купить</h2>
+      <p class="section-sub">Мы нашли ближайшие магазины с этой моделью.</p>
+      <div id="storesList" class="stores-grid"></div>
     </section>
   </main>
 
-  <div class="modal-backdrop" id="drawerBackdrop" hidden></div>
-  <aside class="drawer" id="drawer" role="dialog" aria-modal="true" aria-labelledby="drawerTitle" hidden>
-    <div class="drawer-head">
-      <div>
-        <h2 id="drawerTitle">Где купить</h2>
-        <p id="drawerMeta">Сортировка по цене и расстоянию</p>
-      </div>
-      <button class="btn btn-outline btn-sm" id="closeDrawer" type="button">Закрыть</button>
-    </div>
+  <footer class="footer">
+    <p>© 2025 Glasses MVP. Все права защищены.</p>
+  </footer>
 
-    <div class="drawer-controls">
-      <button class="btn btn-primary btn-sm" id="geoBtn" type="button">Учитывать мою геопозицию</button>
-      <select id="sortSelect" aria-label="Сортировка магазинов">
-        <option value="smart">Выгодно + рядом</option>
-        <option value="price">Сначала дешевле</option>
-        <option value="distance">Сначала ближе</option>
-      </select>
-    </div>
-
-    <ul class="store-list" id="storeList"></ul>
-  </aside>
-
-  <script type="module" src="./app.js"></script>
+  <script type="module" src="app.js"></script>
 </body>
 </html>
