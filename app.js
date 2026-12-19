@@ -2,6 +2,9 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { FilesetResolver, FaceLandmarker } from '@mediapipe/tasks-vision';
 
+/* =========================================================
+   DOM
+   ========================================================= */
 const video = document.getElementById('video');
 const overlay = document.getElementById('overlay');
 const startBtn = document.getElementById('startCam');
@@ -9,25 +12,47 @@ const hint = document.getElementById('hint');
 const modelBtns = document.querySelectorAll('.model-btn');
 const storesList = document.getElementById('storesList');
 
-let renderer, scene, camera, glassesGroup;
+const setHint = (text) => {
+  if (hint) hint.textContent = text;
+};
+
+/* =========================================================
+   STATE
+   ========================================================= */
+let renderer = null;
+let scene = null;
+let camera = null;
+let glassesGroup = null;
 let faceLandmarker = null;
 let currentModelUrl = 'assets/glasses-1.glb';
 let isRunning = false;
+let lastVideoTime = -1;
 
-// ---------- THREE.JS ----------
+/* =========================================================
+   THREE.JS INIT
+   ========================================================= */
 function initThree() {
+  if (!overlay) {
+    console.error('Canvas #overlay не найден в DOM');
+    return;
+  }
+  if (renderer) return;
+
   renderer = new THREE.WebGLRenderer({
     canvas: overlay,
     alpha: true,
-    antialias: true
+    antialias: true,
+    powerPreference: 'high-performance'
   });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-  renderer.setSize(overlay.clientWidth, overlay.clientHeight, false);
+  renderer.setSize(overlay.clientWidth || 640, overlay.clientHeight || 480, false);
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
 
   scene = new THREE.Scene();
+
   camera = new THREE.PerspectiveCamera(
     50,
-    overlay.clientWidth / overlay.clientHeight,
+    (overlay.clientWidth || 640) / (overlay.clientHeight || 480),
     0.1,
     1000
   );
@@ -47,9 +72,24 @@ function initThree() {
   animate();
 }
 
+/* =========================================================
+   MODEL LOADING
+   ========================================================= */
 function loadModel(url) {
+  if (!scene) return;
+
   if (glassesGroup) {
     scene.remove(glassesGroup);
+    glassesGroup.traverse((obj) => {
+      if (obj.isMesh) {
+        obj.geometry?.dispose?.();
+        if (Array.isArray(obj.material)) {
+          obj.material.forEach((m) => m?.dispose?.());
+        } else {
+          obj.material?.dispose?.();
+        }
+      }
+    });
     glassesGroup = null;
   }
 
@@ -59,7 +99,6 @@ function loadModel(url) {
     (gltf) => {
       glassesGroup = gltf.scene;
 
-      // Прозрачные линзы (если в модели есть материалы с именем "lens")
       glassesGroup.traverse((child) => {
         if (child.isMesh) {
           const name = (child.name || '').toLowerCase();
@@ -72,48 +111,37 @@ function loadModel(url) {
         }
       });
 
-      // Начальный масштаб/позиция — подстроим при первом трекинге
+      // Начальный масштаб — подстроится при трекинге
       glassesGroup.scale.setScalar(0.001);
       glassesGroup.position.set(0, 0, 0);
       scene.add(glassesGroup);
 
-      if (hint) hint.textContent = `Модель загружена: ${url.split('/').pop()}`;
+      setHint(`Модель загружена: ${url.split('/').pop()}`);
     },
     undefined,
     (err) => {
       console.error('GLTF load error:', err);
-      if (hint) hint.textContent = 'Не удалось загрузить 3D-модель.';
+      setHint('Не удалось загрузить 3D-модель.');
     }
   );
 }
 
-function animate() {
-  requestAnimationFrame(animate);
-
-  if (isRunning && video.readyState >= 2 && faceLandmarker) {
-    const now = performance.now();
-    const results = faceLandmarker.detectForVideo(video, now);
-
-    if (results.faceLandmarks && results.faceLandmarks.length > 0) {
-      updateGlassesPose(results.faceLandmarks[0]);
-    }
-  }
-
-  if (renderer && scene && camera) {
-    renderer.render(scene, camera);
-  }
-}
-
-// ---------- FACE LANDMARKER ----------
+/* =========================================================
+   FACE LANDMARKER
+   ========================================================= */
 async function initFaceLandmarker() {
+  if (faceLandmarker) return;
+
   const vision = await FilesetResolver.forVisionTasks(
     'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm'
   );
 
+  const isMobile = /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent);
+
   faceLandmarker = await FaceLandmarker.createFromOptions(vision, {
     baseOptions: {
       modelAssetPath: 'assets/face_landmarker.task',
-      delegate: 'GPU'
+      delegate: isMobile ? 'CPU' : 'GPU'
     },
     runningMode: 'VIDEO',
     numFaces: 1,
@@ -122,7 +150,9 @@ async function initFaceLandmarker() {
   });
 }
 
-// ---------- ПОЗИЦИОНИРОВАНИЕ ОЧКОВ ----------
+/* =========================================================
+   POSITIONING
+   ========================================================= */
 const _eyeL = new THREE.Vector3();
 const _eyeR = new THREE.Vector3();
 const _nose = new THREE.Vector3();
@@ -131,9 +161,11 @@ const _right = new THREE.Vector3();
 const _forward = new THREE.Vector3();
 const _basis = new THREE.Matrix4();
 const _quat = new THREE.Quaternion();
+const _center = new THREE.Vector3();
+const _noseOffset = new THREE.Vector3();
 
 function lmToVec(lm, target) {
-  // MediaPipe: x,y в 0..1; переводим в NDC (-1..1), инвертируем Y
+  // MediaPipe: x,y в 0..1 → NDC (-1..1), Y инвертируем
   target.set(lm.x * 2 - 1, -(lm.y * 2 - 1), 0);
   return target;
 }
@@ -141,11 +173,9 @@ function lmToVec(lm, target) {
 function updateGlassesPose(landmarks) {
   if (!glassesGroup) return;
 
-  // Ключевые точки лица
-  // 33 — внешний угол правого глаза (для пользователя левый)
+  // 33 — внешний угол правого глаза (для пользователя)
   // 263 — внешний угол левого глаза
-  // 168 — переносица (между бровями)
-  // 6 — кончик носа (для направления вперёд)
+  // 168 — переносица
   const L = landmarks[33];
   const R = landmarks[263];
   const N = landmarks[168];
@@ -154,71 +184,101 @@ function updateGlassesPose(landmarks) {
   lmToVec(R, _eyeR);
   lmToVec(N, _nose);
 
-  // Межзрачковое расстояние в NDC
   const iod = _eyeL.distanceTo(_eyeR);
   if (iod < 0.0001) return;
 
-  // Масштаб: подбирается эмпирически под вашу GLB-модель.
-  // Если очки слишком маленькие/большие — меняйте коэффициент.
+  // Коэффициент масштаба (подстраивается под GLB)
   const SCALE_FACTOR = 1.15;
   const scale = iod * SCALE_FACTOR;
 
-  // Центр между глазами
-  const center = new THREE.Vector3().addVectors(_eyeL, _eyeR).multiplyScalar(0.5);
+  _center.addVectors(_eyeL, _eyeR).multiplyScalar(0.5);
+  _noseOffset.copy(_nose).sub(_center).multiplyScalar(0.35);
 
-  // Смещение вниз к переносице (очки сидят чуть ниже линии глаз)
-  const noseOffset = _nose.clone().sub(center).multiplyScalar(0.35);
-  const position = center.clone().add(noseOffset);
-
-  // Глубина: выносим очки немного вперёд от лица
+  const position = _center.clone().add(_noseOffset);
   position.z = -0.05;
 
-  // Ориентация: строим базис из направлений
-  _right.copy(_eyeR).sub(_eyeL).normalize();       // ось X очков
+  // Базис
+  _right.copy(_eyeR).sub(_eyeL).normalize();
   _up.set(0, 1, 0);
-  _forward.crossVectors(_right, _up).normalize();  // ось Z
-  _up.crossVectors(_forward, _right).normalize();  // ось Y
+  _forward.crossVectors(_right, _up).normalize();
+  _up.crossVectors(_forward, _right).normalize();
 
   _basis.makeBasis(_right, _up, _forward);
   _quat.setFromRotationMatrix(_basis);
 
-  // Применяем к группе очков
   glassesGroup.position.copy(position);
   glassesGroup.quaternion.copy(_quat);
   glassesGroup.scale.setScalar(scale);
 
-  // Поворот на 180° по Y, если модель смотрит не в ту сторону
+  // Если модель смотрит задом наперёд — раскомментируйте:
   // glassesGroup.rotateY(Math.PI);
 }
 
-// ---------- КАМЕРА ----------
+/* =========================================================
+   RENDER LOOP
+   ========================================================= */
+function animate() {
+  requestAnimationFrame(animate);
+
+  if (isRunning && faceLandmarker && video.readyState >= 2) {
+    if (video.currentTime !== lastVideoTime) {
+      lastVideoTime = video.currentTime;
+      const results = faceLandmarker.detectForVideo(video, performance.now());
+      if (results.faceLandmarks?.length > 0) {
+        updateGlassesPose(results.faceLandmarks[0]);
+      }
+    }
+  }
+
+  if (renderer && scene && camera) {
+    renderer.render(scene, camera);
+  }
+}
+
+/* =========================================================
+   CAMERA START
+   ========================================================= */
 async function startCamera() {
+  if (!overlay) {
+    setHint('Ошибка: область предпросмотра не найдена.');
+    return;
+  }
+
   try {
+    setHint('Запрашиваем доступ к камере…');
+
     const stream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } },
+      video: {
+        facingMode: 'user',
+        width: { ideal: 1280 },
+        height: { ideal: 720 }
+      },
       audio: false
     });
+
     video.srcObject = stream;
     await video.play();
 
     if (!faceLandmarker) {
-      if (hint) hint.textContent = 'Загружаем модель лица…';
+      setHint('Загружаем модель лица…');
       await initFaceLandmarker();
     }
 
     if (!renderer) initThree();
 
     isRunning = true;
-    if (hint) hint.textContent = 'Камера включена. Наведите лицо в кадр.';
+    setHint('Камера включена. Наведите лицо в кадр.');
   } catch (e) {
     console.error(e);
-    if (hint) hint.textContent = 'Нет доступа к камере. Разрешите доступ в браузере.';
+    setHint('Нет доступа к камере. Разрешите доступ в браузере.');
   }
 }
 
 startBtn?.addEventListener('click', startCamera);
 
-// ---------- ПЕРЕКЛЮЧЕНИЕ МОДЕЛЕЙ ----------
+/* =========================================================
+   MODEL SWITCH
+   ========================================================= */
 modelBtns.forEach((btn) => {
   btn.addEventListener('click', () => {
     modelBtns.forEach((b) => b.classList.remove('active'));
@@ -228,50 +288,64 @@ modelBtns.forEach((btn) => {
   });
 });
 
-// ---------- РАЗМЕР ----------
+/* =========================================================
+   RESIZE
+   ========================================================= */
 function resizeRenderer() {
-  if (!renderer) return;
+  if (!renderer || !overlay) return;
   const w = overlay.clientWidth;
   const h = overlay.clientHeight;
+  if (w === 0 || h === 0) return;
   renderer.setSize(w, h, false);
   camera.aspect = w / h;
   camera.updateProjectionMatrix();
 }
 window.addEventListener('resize', resizeRenderer);
 
-// ---------- МАГАЗИНЫ ----------
+/* =========================================================
+   STORES
+   ========================================================= */
 async function loadStores() {
+  if (!storesList) return;
+
   try {
     const res = await fetch('data/stores.json');
     const stores = await res.json();
 
     const current = currentModelUrl.split('/').pop().replace('.glb', '');
+
     const matched = stores.filter((s) => {
-      if (!s.models && !s.model) return true;
-      const models = s.models || [s.model];
-      return models.some((m) => String(m).toLowerCase().includes(current.toLowerCase()));
+      const models = s.models || (s.model ? [s.model] : null);
+      if (!models) return true;
+      return models.some((m) =>
+        String(m).toLowerCase().includes(current.toLowerCase())
+      );
     });
 
     renderStores(matched.length ? matched : stores);
   } catch (e) {
     console.error(e);
-    if (storesList) {
-      storesList.innerHTML = '<p class="hint">Не удалось загрузить список магазинов.</p>';
-    }
+    storesList.innerHTML =
+      '<p class="hint">Не удалось загрузить список магазинов.</p>';
   }
 }
 
 function renderStores(stores) {
   if (!storesList) return;
+
   storesList.innerHTML = stores
     .map(
       (s) => `
       <div class="store-card">
         <h3>${s.name || 'Магазин'}</h3>
-        <p>${s.address || ''}</p>
+        ${s.address ? `<p>${s.address}</p>` : ''}
         ${s.price ? `<p>Цена: ${s.price}</p>` : ''}
         ${s.phone ? `<p>Тел: ${s.phone}</p>` : ''}
-        ${s.url ? `<a class="btn btn-secondary" style="margin-top:12px" href="${s.url}" target="_blank">Перейти</a>` : ''}
+        ${
+          s.url
+            ? `<a class="btn btn-secondary" style="margin-top:12px" href="${s.url}" target="_blank" rel="noopener">Перейти</a>`
+            : ''
+        }
       </div>`
     )
     .join('');

@@ -2,23 +2,23 @@
 <html lang="ru">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>Glasses — AR-примерка</title>
   <link rel="stylesheet" href="styles.css" />
   <script type="importmap">
-{
-  "imports": {
-    "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
-    "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/",
-    "@mediapipe/tasks-vision": "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs"
+  {
+    "imports": {
+      "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+      "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/",
+      "@mediapipe/tasks-vision": "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs"
+    }
   }
-}
-</script>
+  </script>
 </head>
 <body>
   <header class="nav">
     <div class="nav-inner">
-      <a href="#" class="nav-logo">◎</a>
+      <a href="#" class="nav-logo" aria-label="Glasses">◎</a>
       <nav class="nav-links">
         <a href="#tryon">Примерка</a>
         <a href="#models">Модели</a>
@@ -43,17 +43,21 @@
 
     <section id="tryon" class="section">
       <h2 class="section-title">Примерка</h2>
+
       <div class="viewer-wrap">
         <div class="viewer-stage" id="viewerStage">
           <video id="video" autoplay playsinline muted></video>
           <canvas id="overlay"></canvas>
         </div>
+
         <div class="viewer-controls">
-          <button id="startCam" class="btn btn-primary">Включить камеру</button>
-          <div class="model-switcher">
-            <button class="model-btn active" data-model="assets/glasses-1.glb">Модель 1</button>
-            <button class="model-btn" data-model="assets/glasses-2.glb">Модель 2</button>
+          <button id="startCam" class="btn btn-primary" type="button">Включить камеру</button>
+
+          <div class="model-switcher" id="models">
+            <button class="model-btn active" type="button" data-model="assets/glasses-1.glb">Модель 1</button>
+            <button class="model-btn" type="button" data-model="assets/glasses-2.glb">Модель 2</button>
           </div>
+
           <p class="hint" id="hint">Нажмите «Включить камеру» и разрешите доступ.</p>
         </div>
       </div>
