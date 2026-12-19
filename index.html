@@ -269,9 +269,10 @@
   <input type="file" id="photoInput" class="file-input-hidden" accept="image/*" capture="user" tabindex="-1" aria-hidden="true">
 
   <script>
-    // Для GitHub Pages укажите здесь URL вашего backend-прокси:
-    // window.OCHI_CONFIG = { tryOnEndpoint: 'https://your-proxy.example.com/api/try-on' };
-  </script>
+  window.OCHI_CONFIG = {
+    tryOnEndpoint: 'https://ochi-proxy.eldata4erka.workers.dev/api/try-on'
+  };
+</script>
   <script type="module" src="./app.js"></script>
 </body>
 </html>
